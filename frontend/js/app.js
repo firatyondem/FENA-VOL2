@@ -73,6 +73,8 @@ const REASONS = {
   DexDeliveredLess: "the exchange delivered less than it promised",
   // The wallet (live mode)
   NoWallet: "no wallet found: install MetaMask, or use practice mode",
+  NoSmartWallet: "passkey login isn't available on this network",
+  SmartWalletLoadFailed: "the passkey login couldn't load; check your connection and try again",
   WrongNetwork: "your wallet is on another network",
   UserRejected: "you cancelled in your wallet",
   NotConnected: "connect your wallet first",

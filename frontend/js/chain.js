@@ -124,6 +124,31 @@ const Chain = {
   // The browser's own wallet (MetaMask or another extension), or null
   injectedWallet() { return window.ethereum || null; },
 
+  // Coinbase Smart Wallet: an account behind a passkey (Face ID, fingerprint), with no extension and no seed phrase.
+  // Only on networks that set smartWallet in config.js. The SDK (vendor/, ~160 kB) loads on first use, so the page
+  // stays light for visitors who never log in; preloadSmartWallet starts that early, so the wallet's popup still
+  // opens straight on the click.
+  smartWalletAvailable() { return Boolean(this.network?.smartWallet); },
+  preloadSmartWallet() {
+    if (!this.smartWalletAvailable()) return Promise.resolve(null);
+    this.smartWalletLoading ??= import(new URL("vendor/coinbase-wallet-sdk.mjs", document.baseURI).href)
+      .then(({ createCoinbaseWalletSDK }) => createCoinbaseWalletSDK({
+        appName: APP_NAME,
+        appChainIds: [this.chainId],
+        preference: { options: "smartWalletOnly" },
+      }).getProvider())
+      .catch(error => { this.smartWalletLoading = null; throw error; }); // a failed download may be retried
+    return this.smartWalletLoading;
+  },
+  async smartWallet() {
+    if (!this.smartWalletAvailable()) throw new Revert("NoSmartWallet");
+    try {
+      return await this.preloadSmartWallet();
+    } catch {
+      throw new Revert("SmartWalletLoadFailed");
+    }
+  },
+
   // Asks `wallet` (an EIP-1193 provider) for an account on this network. onAccount runs again whenever the user
   // switches accounts.
   async connect(onAccount, wallet = this.injectedWallet()) {
