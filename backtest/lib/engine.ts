@@ -71,7 +71,8 @@ export interface BacktestResult {
     winRatePct: number;
     largestLossUsdc: number;
     priceChecksOpened: number;
-    priceChecksRefused: Record<string, number>;
+    // Why each price check that never bought expired: the last reason its P1 failed
+    priceChecksExpired: Record<string, number>;
     relevantPosts: number;
   };
   trades: Trade[];
@@ -126,8 +127,10 @@ export const runBacktest = async (options: BacktestOptions): Promise<BacktestRes
     if (!series[asset.asset]) throw new Error(`No saved prices for ${asset.asset}; run backtest/fetch.ts for it`);
   }
   const posts = [...options.posts].sort((a, b) => a.createdAt - b.createdAt);
+  // By default from the first post to the end of the saved prices, so the last post's trade can play out
   const from = options.from ?? posts[0]?.createdAt ?? 0;
-  const to = options.to ?? posts.at(-1)?.createdAt ?? from;
+  const pricesEnd = Math.min(...rule.assets.map((a) => (series[a.asset] as PriceSeries).last ?? 0));
+  const to = options.to ?? Math.max(posts.at(-1)?.createdAt ?? from, pricesEnd);
   const inPeriod = posts.filter((post) => post.createdAt >= from && post.createdAt <= to && rule.accounts[post.author]);
   // The agent can't read a post before the bar after it closed, and polls at most this often
   const interval = Math.max(...rule.assets.map((a) => (series[a.asset] as PriceSeries).times[1]! - (series[a.asset] as PriceSeries).times[0]!));
@@ -157,13 +160,18 @@ export const runBacktest = async (options: BacktestOptions): Promise<BacktestRes
   const opened = new Map<string, { account: string; postId: string }>();
   const bought = new Map<string, { at: number; triggerId: string }>();
   const sold = new Map<string, { at: number; kind: string; usdcOut: string }>();
-  const refused: Record<string, number> = {};
+  const lastMiss = new Map<string, string>();
+  const expiredBy: Record<string, number> = {};
   let relevantPosts = 0;
   log.subscribe((event) => {
     if (event.kind === 'trigger.opened') opened.set(event.triggerId, { account: event.account, postId: event.postId });
     else if (event.kind === 'trigger.bought') bought.set(event.positionId, { at: clock.now, triggerId: event.triggerId });
     else if (event.kind === 'position.sold') sold.set(event.positionId, { at: clock.now, kind: event.sellKind, usdcOut: event.usdcOut });
-    else if (event.kind === 'trigger.rejected') refused[event.reason] = (refused[event.reason] ?? 0) + 1;
+    else if (event.kind === 'trigger.checked' && event.verdict !== 'submitting') lastMiss.set(event.triggerId, event.verdict);
+    else if (event.kind === 'trigger.expired') {
+      const why = lastMiss.get(event.triggerId) ?? 'no fresh price inside the window';
+      expiredBy[why] = (expiredBy[why] ?? 0) + 1;
+    }
     else if (event.kind === 'post.classified' && event.results.some((r) => r.relevant)) relevantPosts++;
   });
 
@@ -227,6 +235,17 @@ export const runBacktest = async (options: BacktestOptions): Promise<BacktestRes
     }
     return total + config.depositUsdc * (1 - shares / 10_000);
   };
+  // The clock skips quiet stretches, when nothing is open and the value can't move, so fill an hourly grid with the last
+  // recorded value: the chart then shows the whole period, and holding (which does move) is sampled at every hour
+  const grid: [number, number][] = [];
+  let k = 0;
+  for (let time = from; time <= to; time += 3600) {
+    while (k + 1 < equity.length && (equity[k + 1] as [number, number])[0] <= time) k++;
+    grid.push([time, (equity[k] as [number, number])[1]]);
+  }
+  const last = equity.at(-1);
+  if (last && grid.at(-1)?.[0] !== last[0]) grid.push(last);
+  equity.splice(0, equity.length, ...grid);
   const holdEquity = equity.map(([time]) => [time, holdAt(time)] as [number, number]);
 
   const trades: Trade[] = [];
@@ -277,7 +296,7 @@ export const runBacktest = async (options: BacktestOptions): Promise<BacktestRes
       winRatePct: trades.length ? Math.round((trades.filter((t) => t.pnlUsdc > 0).length / trades.length) * 1e4) / 100 : 0,
       largestLossUsdc: losses.length ? Math.round(-Math.min(...losses) * 100) / 100 : 0,
       priceChecksOpened: opened.size,
-      priceChecksRefused: refused,
+      priceChecksExpired: expiredBy,
       relevantPosts,
     },
     trades,

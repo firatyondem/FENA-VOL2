@@ -60,6 +60,15 @@ test('the synthetic scenarios end as designed, through the agent\'s own gates an
   assert.ok(result.equity.length > 10 && result.holdEquity.length === result.equity.length);
 });
 
+test('without a period it runs to the end of the prices, so the last post still trades, and says why checks expired', async () => {
+  const result = await runBacktest({ profiles: loadProfiles(), config, watchlist, posts: syntheticPosts().posts, series: series() });
+  assert.equal(result.trades.length, 3, 'the last post (ETH, stagnation) is read and plays out');
+  assert.deepEqual(result.summary.priceChecksExpired, {
+    'the price did not rise enough': 1,
+    'the rise is above the spike cap, a possible trap or bad data': 1,
+  });
+});
+
 test('a post the agent reads more than 30 minutes late is too old for the vault, so nothing opens', async () => {
   const result = await runBacktest({
     profiles: loadProfiles(), config, watchlist, posts: syntheticPosts().posts, series: series(), from: START, to: END, pollDelaySec: 1900,

@@ -87,5 +87,5 @@ ${result.posts} posts from ${result.accounts.map((a) => `@${a}`).join(', ')} · 
 Rule:     ${pct(s.totalReturnPct)}  (${s.startUsdc} -> ${s.endUsdc} mUSDC)
 Holding:  ${pct(s.holdReturnPct)}
 Trades:   ${s.trades} (${s.closedTrades} closed), win rate ${s.winRatePct}%, largest loss ${s.largestLossUsdc} mUSDC
-Checks:   ${s.relevantPosts} relevant posts, ${s.priceChecksOpened} price checks opened, refused: ${JSON.stringify(s.priceChecksRefused)}
+Checks:   ${s.relevantPosts} relevant posts, ${s.priceChecksOpened} price checks opened, expired without a buy: ${JSON.stringify(s.priceChecksExpired)}
 Wrote backtest/results/${name}.json in ${((Date.now() - started) / 1000).toFixed(1)} s`);

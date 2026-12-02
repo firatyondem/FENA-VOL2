@@ -23,6 +23,7 @@
     "src",
     "scripts",
     "test",
-    "../shared/pyth"
+    "../shared/pyth",
+    "../backtest"
   ]
 }

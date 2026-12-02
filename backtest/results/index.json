@@ -1,0 +1,8 @@
+{
+ "runs": [
+  {
+   "file": "synthetic-example.json",
+   "title": "Example rule on synthetic data (engine check) (synthetic data)"
+  }
+ ]
+}
