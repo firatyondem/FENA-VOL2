@@ -26,11 +26,20 @@
 
   <!-- ===== Live mode: load and wallet problems ===== -->
   <div class="banner hidden" id="liveBanner" role="alert"></div>
+  <!-- ===== Live demo: a throwaway key in this browser ===== -->
+  <div class="demo-banner hidden" id="demoBanner" role="status">
+    <div><b>Live demo account</b> · test money on the test network, worth nothing. Its key lives only in this browser: clearing site data or "Reset demo" deletes it.
+      <div class="small" id="demoStatus"></div></div>
+    <div class="buttons">
+      <button class="btn small primary hidden" id="demoSetupBtn">Set up the demo for me</button>
+      <button class="btn small danger" id="demoResetBtn">Reset demo</button>
+    </div>
+  </div>
 
   <!-- ===== Hero ===== -->
   <section class="hero">
     <div>
-      <span class="eyebrow">powered by signed AirnodeHub data</span>
+      <span class="eyebrow">powered by Pyth's signed prices</span>
       <h1>The AI proposes.<br><span>The contract decides.</span></h1>
     </div>
     <p>Set your rule once. An agent watches market-moving posts, but nothing is invested unless a signed price trend confirms it. Two checks, one decision.</p>
@@ -63,6 +72,9 @@
     <button class="tab" data-tab="money">Money</button>
     <button class="tab" data-tab="activity">Activity</button>
     <button class="tab" data-tab="history">History</button>
+    <button class="tab" data-tab="decisions">Decisions</button>
+    <button class="tab" data-tab="costs">Costs</button>
+    <button class="tab" data-tab="backtest">Backtest</button>
     <button class="tab" data-tab="profile">Profile</button>
   </nav>
 
@@ -100,6 +112,8 @@
           <h3>Your rule in one sentence</h3>
           <p class="sentence" id="ruleSentence"></p>
           <p class="small"><span class="muted" id="confirmCount"></span> <span class="error" id="ruleErrors"></span></p>
+          <p class="muted small" id="ruleAdvice" role="status"></p>
+          <div class="impact" id="ruleImpact" role="status"></div>
           <div class="buttons">
             <button class="btn primary" id="saveRuleBtn" disabled>Confirm &amp; save rule</button>
             <button class="btn" id="pauseBtn" disabled>Pause rule</button>
@@ -199,6 +213,62 @@
       </div>
     </section>
 
+    <!-- ===== DECISIONS (B6): every post the agent saw, what the AI said, what the vault did ===== -->
+    <section class="panel hidden" id="tab-decisions">
+      <div class="explain">For <b>every post</b> from the accounts your rule watches: what the AI said and why, and for each asset what the vault did, with the transaction as proof. Most posts are skipped by a cheap keyword filter before any AI sees them.</div>
+      <div class="card">
+        <div class="cond-head">
+          <h2>Decision log</h2>
+          <div class="filters" style="margin:0">
+            <label class="toggle small" style="margin:0"><input type="checkbox" id="decRelevant"> only relevant posts</label>
+            <label class="toggle small" style="margin:0"><input type="checkbox" id="decTrades"> only trades</label>
+          </div>
+        </div>
+        <p class="source-note" id="decSource"></p>
+        <div class="feed" id="decisionList"><p class="muted small">Loading…</p></div>
+      </div>
+    </section>
+
+    <!-- ===== COSTS (B5): what running the rule costs ===== -->
+    <section class="panel hidden" id="tab-costs">
+      <div class="explain">What it costs to run <b>your rule</b>: reading posts, asking the AI, Pyth's price fees and gas. Polling an account is shared by every rule that watches it, so each user pays only their part.</div>
+      <div class="cost-grid" id="costKpis"></div>
+      <div class="card" style="margin-top:16px">
+        <h2>The last 7 days</h2>
+        <p class="source-note" id="costSource"></p>
+        <div id="costChart"></div>
+        <div class="table-wrap" id="costTable"></div>
+      </div>
+      <div class="card" style="margin-top:16px">
+        <h2>Why it's cheap</h2>
+        <ul class="muted">
+          <li><b style="color:var(--text)">Shared polling.</b> Each watched account is read once per round, however many rules watch it, and the cost is split between them.</li>
+          <li><b style="color:var(--text)">Smart polling.</b> Often during market hours and right after an account posted; rarely at night and after long quiet spells.</li>
+          <li><b style="color:var(--text)">Filter first.</b> A post that mentions none of your topics never reaches an AI. The rest go to a small, cheap model, and only an unsure answer goes to a bigger one. Every answer is kept, so no post is judged twice.</li>
+          <li><b style="color:var(--text)">Prices only when needed.</b> A Pyth price is bought only for a post that passed, and when a sale is due.</li>
+        </ul>
+      </div>
+    </section>
+
+    <!-- ===== BACKTEST (B7): would this rule have made money? ===== -->
+    <section class="panel hidden" id="tab-backtest">
+      <div class="explain">The honest question: <b>would this rule have made money?</b> A backtest replays saved posts and prices through the agent's own checks and keeper, the same code that trades live, and compares the result with simply holding the asset.</div>
+      <div class="card">
+        <div class="cond-head"><h2>Result</h2><select id="btRun" aria-label="pick a backtest run"></select></div>
+        <p class="source-note" id="btSource"></p>
+        <div class="cost-grid" id="btKpis"></div>
+        <div id="btChart" style="margin-top:16px"></div>
+      </div>
+      <div class="card" style="margin-top:16px">
+        <h2>Every simulated trade</h2>
+        <div class="table-wrap" id="btTrades"></div>
+      </div>
+      <div class="card" style="margin-top:16px">
+        <h2>Run your own</h2>
+        <p class="muted small">The runs above are made on the command line, from data saved once: <code>node backtest/run.ts --rule my-rule.json</code> in the repo. See <code>backtest/README.md</code>.</p>
+      </div>
+    </section>
+
     <!-- ===== PROFILE ===== -->
     <section class="panel hidden" id="tab-profile">
       <div class="card">
@@ -212,11 +282,22 @@
             <button class="btn small" id="logoutBtn">Log out</button>
           </div>
         </div>
-        <p class="muted small" style="margin-bottom:0">Your personal details are stored in this browser only and are never written on-chain.</p>
+      </div>
+      <!-- Live mode: the wallet is the account -->
+      <div class="card hidden" id="walletCard" style="margin-top:16px">
+        <div class="cond-head"><h2>Your wallet</h2><span class="badge info" id="walletKind"></span></div>
+        <div class="wallet-address">
+          <span class="mono" id="walletAddress"></span>
+          <button class="btn small" id="copyAddressBtn" type="button">Copy</button>
+          <a class="small" id="walletExplorer" target="_blank" rel="noopener"></a>
+        </div>
+        <dl class="details" id="walletBalances"></dl>
+        <p class="muted small" id="walletHint" style="margin-bottom:0"></p>
       </div>
       <div class="grid2 even" style="margin-top:16px">
         <div class="card">
           <div class="cond-head"><h2>Personal details</h2><button class="btn small" id="editDetailsBtn">Edit</button></div>
+          <p class="muted small" style="margin-top:0">Stored in this browser only, never written on-chain.</p>
           <dl class="details" id="detailsView"></dl>
           <form id="detailsForm" class="hidden">
             <div class="field"><label for="fFirstName">first name</label><input type="text" id="fFirstName" maxlength="40" required></div>
@@ -246,8 +327,12 @@
     <section class="panel hidden" id="tab-tamper">
       <div class="explain"><b>For judges.</b> This page proves the contract can't be tricked. Each button sends signed price data to the contract: the first is real and fresh and must be accepted; the others are faked in one way each and must be blocked before any money moves. You can also paste your own signed response.</div>
       <div class="explain practice-only"><b>Practice mode: this tab is a simulation.</b> It runs the practice model of the contract in your browser. Open live mode to test the deployed vault.</div>
-      <div class="explain live-only hidden"><b>This tab asks the deployed vault.</b> Every result below comes from its read-only <code>checkPrice</code>, the same check each buy and sell runs. It needs no wallet and no gas, and nothing can move. The buttons fetch a fresh signed price straight from Nodary and fake it here in your browser; a pasted response goes straight to the vault. <code>npm run tamper-demo</code> in <code>agent/</code> does the same from a terminal. The replay check belongs to a buy, so <code>forge test</code> in <code>contracts/</code> covers it.</div>
-      <div class="card">
+      <div class="explain live-only hidden"><b>This tab asks the deployed vault.</b> Every result below comes from its read-only <code>checkPrice</code>, the same check each buy and sell runs. It needs no wallet and no gas, and nothing can move. The agent fetches a real, fresh Pyth price update and builds each forgery from it (Pyth's price service needs an API key, which must not reach a browser); your browser sends each one to the vault and shows its answer. A pasted update goes straight to the vault. <code>npm run tamper-demo</code> in <code>agent/</code> does the same from a terminal. The replay check belongs to a buy, so <code>forge test</code> in <code>contracts/</code> covers it.</div>
+      <div class="card live-only hidden">
+        <div class="buttons" id="liveTamperButtons"><button class="btn primary" id="loadTamperBtn">Get a fresh Pyth update and its forgeries</button></div>
+        <p class="muted small" id="tamperStatus" style="margin-bottom:0"></p>
+      </div>
+      <div class="card practice-only">
         <div class="buttons" id="tamperButtons">
           <button class="btn primary" data-kind="valid">Real, fresh response</button>
           <button class="btn" data-kind="edited">1 · One value edited</button>
@@ -259,13 +344,13 @@
       </div>
       <div class="grid2 even" style="margin-top:16px">
         <div class="card">
-          <h2>Response sent</h2>
+          <h2>Price data sent</h2>
           <pre class="code" id="tamperJson">Click a button above.</pre>
-          <p class="muted small">Paste your own signed response:</p>
+          <p class="muted small"><span class="practice-only">Paste your own signed response:</span><span class="live-only hidden">Paste your own Pyth update, as a JSON list of hex strings (Hermes's <code>binary.data</code> with <code>0x</code> in front):</span></p>
           <textarea id="judgeJson" placeholder='{"requestHash":"0x…","timestamp":1793000000,"data":{"price":3400},"signature":"0x…"}'></textarea>
           <label class="muted small live-only hidden" style="display:block;margin-top:10px">Check it as the price of
             <select id="judgeAsset">
-              <option>ETH</option><option>BTC</option><option>DOGE</option><option>OIL</option><option>TSLA</option>
+              <option>ETH</option><option>BTC</option><option>DOGE</option><option>OIL</option><option>TSLA</option><option>SPY</option>
             </select>
           </label>
           <button class="btn" id="judgeSubmitBtn" style="margin-top:10px">Submit pasted response</button>
@@ -341,6 +426,11 @@
         <p class="muted small">Face ID, fingerprint or your device's PIN, through Coinbase Smart Wallet. Nothing to install and no seed phrase.</p>
       </div>
       <button class="btn primary" id="connectBtn" type="button" style="width:100%">Connect wallet</button>
+      <div id="demoLogin" class="hidden" style="margin-top:16px">
+        <button class="btn" id="demoBtn" type="button" style="width:100%">Try the live demo: no wallet needed</button>
+        <p class="muted small">Makes a test account in this browser and funds it with free test money, then you use the real vault on the test network. The key stays in this browser only.</p>
+      </div>
+      <div class="muted small" id="connectStatus" role="status"></div>
       <div class="error" id="connectError"></div>
       <p class="muted small" style="margin-bottom:0"><button class="link small" data-goto="tamper" type="button">For judges: test the vault without a wallet →</button></p>
     </div>

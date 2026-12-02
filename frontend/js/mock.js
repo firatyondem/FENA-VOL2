@@ -62,14 +62,15 @@ const Mock = {
   setPaused(p) { this.paused = p; },
   setRule(rule) { this.rule = rule; },
 
-  dailyCap() { return (this.vault + this.spentToday) * this.rule.dailyPct / 100; },
+  // The limits are amounts, as the vault stores them
+  dailyCap() { return this.rule.dailyLimit; },
 
   // ---------- Market hours (mock version of the contract's check) ----------
   marketOpen(asset) {
     if (this.forceMarketOpen) return true;
     const now = new Date(), day = now.getUTCDay(), h = now.getUTCHours() + now.getUTCMinutes() / 60;
     if (ASSETS[asset].hours === "24/7") return true;
-    if (asset === "TSLA") return day >= 1 && day <= 5 && h >= 13.5 && h < 20; // NYSE in UTC, no holidays
+    if (asset === "TSLA" || asset === "SPY") return day >= 1 && day <= 5 && h >= 13.5 && h < 20; // NYSE in UTC, no holidays
     // Oil futures: roughly Sunday 22:00 to Friday 21:00 UTC
     if (day === 6) return false;
     if (day === 5 && h >= 21) return false;
@@ -115,7 +116,7 @@ const Mock = {
     const amount = r.buyAmount;
     if (this.paused) fail("RulePaused");
     if (Date.now() - this.lastTradeAt < r.cooldownHours * 3600e3) fail("CooldownActive");
-    if (amount > this.vault * r.maxPerTradePct / 100) fail("MaxPerTradeExceeded");
+    if (amount > r.maxPerTrade) fail("MaxPerTradeExceeded");
     if (this.spentToday + amount > this.dailyCap()) fail("DailyLimitReached");
     const assetCap = this.dailyCap() * p.share / 100;
     if ((this.spentByAsset[t.asset] || 0) + amount > assetCap) fail("AssetBudgetUsedUp");

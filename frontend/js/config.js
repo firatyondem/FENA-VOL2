@@ -9,11 +9,14 @@ const ASSETS = {
   // DOGE has no profile in the spec yet ("needs wider limits than ETH"). Team to confirm.
   DOGE: { token: "tDOGE", label: "Dogecoin",        hours: "24/7",           trend: 5,   spike: 20, minWait: 30, maxWindow: 240, mockPrice: 0.21, draft: true },
   TSLA: { token: "tTSLA", label: "Tesla",           hours: "Exchange hours", trend: 2,   spike: 8,  minWait: 60, maxWindow: 390, mockPrice: 420 },
+  SPY:  { token: "tSPY",  label: "S&P 500 ETF",     hours: "Exchange hours", trend: 1,   spike: 5,  minWait: 60, maxWindow: 390, mockPrice: 600 },
   OIL:  { token: "tOIL",  label: "Crude oil (WTI)", hours: "~24/5",          trend: 1.5, spike: 5,  minWait: 60, maxWindow: 360, mockPrice: 72 },
 };
 
-// Selling defaults (spec "Selling"): take profit, stagnation exit after Z hours within ±Y%
-const SELL_DEFAULTS = { takeProfit: 8, stagnationHours: 24, stagnationBand: 1 };
+// Selling defaults (shared/asset-profiles.json ruleDefaults): take profit, stop-loss, stagnation exit after Z hours
+// within ±Y%. maxStopLoss is the profile's limit, used until the vault's own profile is read.
+const SELL_DEFAULTS = { takeProfit: 8, stopLoss: 5, stagnationHours: 24, stagnationBand: 1 };
+const MAX_STOP_LOSS = 20;
 
 // Spending limits (spec "Rule builder")
 const LIMIT_DEFAULTS = { maxPerTradePct: 5, dailyPct: 20, cooldownHours: 24 };
@@ -37,6 +40,7 @@ const TOPICS = {
   BTC:  ["crypto reserve", "SEC and crypto rules", "stablecoin laws", "Fed and interest rates", "Bitcoin"],
   DOGE: ["Dogecoin", "DOGE memes"],
   TSLA: ["Tesla", "EV tax credits", "auto tariffs on China", "self-driving rules", "Musk-Trump disputes"],
+  SPY:  ["tariffs", "Fed and interest rates", "recession", "stock market", "government shutdown"],
 };
 
 // ===== Live mode =====
@@ -50,16 +54,19 @@ const APP_NAME = "Signal Vault";
 
 // Contract addresses come from shared/deployments/<chain id>.json. Only public addresses here, never keys.
 // agent: the agent's wallet, which a saved rule names as the only one that may open triggers.
+// agentApi: the agent's HTTP API (agent/src/console/server.ts): Pyth price updates for a manual sell and the tamper
+//   test, costs, decisions, the demo faucet, and its console (the Wire Desk). ?agent=<url> overrides it.
 // smartWallet: offer login with a passkey (Coinbase Smart Wallet). It serves Base networks only, not anvil.
 const NETWORKS = {
   31337: { name: "Anvil (local)", rpc: "http://127.0.0.1:8545", agent: "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
-           agentConsole: "http://127.0.0.1:4173", explorer: null, pollMs: 2000 },
+           agentApi: "http://127.0.0.1:4173", explorer: null, pollMs: 2000 },
   // publicnode, because sepolia.base.org answers getLogs for only 200 blocks, which keeps a judge waiting
   84532: { name: "Base Sepolia", rpc: "https://base-sepolia-rpc.publicnode.com", agent: "0x6fDA8cFC033C531f1D682655Ba4eF9038b7C80f8" /* set at go-live */,
-           agentConsole: "http://127.0.0.1:4173", explorer: "https://sepolia.basescan.org", pollMs: 5000, logChunk: 10000,
-           smartWallet: true },
+           agentApi: "https://fena-agent.fly.dev" /* fly.toml's app; set at go-live */,
+           explorer: "https://sepolia.basescan.org", pollMs: 5000, logChunk: 10000, smartWallet: true },
 };
-// The agent's console listens on the machine that runs the agent, so a page on a public host has none
-if (!["localhost", "127.0.0.1"].includes(location.hostname)) for (const network of Object.values(NETWORKS)) network.agentConsole = null;
-// Nodary signs ETH, BTC and DOGE prices for free and answers browsers, so the tamper test needs no agent
-const NODARY_URL = "https://airnode-nodary.fly.dev/";
+// Only on a page served from this machine: a shared link must not point visitors at someone else's "agent"
+if (["localhost", "127.0.0.1"].includes(location.hostname)) {
+  const override = new URLSearchParams(location.search).get("agent");
+  if (override && /^https?:\/\/[^\s"'<>]+$/.test(override)) for (const network of Object.values(NETWORKS)) network.agentApi = override.replace(/\/$/, "");
+}

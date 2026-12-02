@@ -1,0 +1,6 @@
+{
+  "name": "@api3-fena/backtest",
+  "private": true,
+  "description": "Replays saved posts and prices through the agent's own engine; its dependencies are the agent's (npm ci in agent/)",
+  "type": "module"
+}
