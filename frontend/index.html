@@ -212,11 +212,22 @@
             <button class="btn small" id="logoutBtn">Log out</button>
           </div>
         </div>
-        <p class="muted small" style="margin-bottom:0">Your personal details are stored in this browser only and are never written on-chain.</p>
+      </div>
+      <!-- Live mode: the wallet is the account -->
+      <div class="card hidden" id="walletCard" style="margin-top:16px">
+        <div class="cond-head"><h2>Your wallet</h2><span class="badge info" id="walletKind"></span></div>
+        <div class="wallet-address">
+          <span class="mono" id="walletAddress"></span>
+          <button class="btn small" id="copyAddressBtn" type="button">Copy</button>
+          <a class="small" id="walletExplorer" target="_blank" rel="noopener"></a>
+        </div>
+        <dl class="details" id="walletBalances"></dl>
+        <p class="muted small" id="walletHint" style="margin-bottom:0"></p>
       </div>
       <div class="grid2 even" style="margin-top:16px">
         <div class="card">
           <div class="cond-head"><h2>Personal details</h2><button class="btn small" id="editDetailsBtn">Edit</button></div>
+          <p class="muted small" style="margin-top:0">Stored in this browser only, never written on-chain.</p>
           <dl class="details" id="detailsView"></dl>
           <form id="detailsForm" class="hidden">
             <div class="field"><label for="fFirstName">first name</label><input type="text" id="fFirstName" maxlength="40" required></div>
