@@ -177,7 +177,7 @@ function showWalletChoices() {
 }
 
 // Both login buttons: wait for the vault, then let Chain.connect ask the wallet that `pick` returns
-async function login(pick) {
+async function login(kind, pick) {
   $("connectError").textContent = "";
   await live.loading; // a click before the vault finished loading waits for it
   if (!live.ready) { $("connectError").textContent = "The vault isn't loaded, so there's nothing to connect to."; return; }
@@ -185,15 +185,15 @@ async function login(pick) {
   buttons.forEach(b => b.disabled = true);
   try {
     const wallet = await pick();
-    if (wallet) await Chain.connect(onWalletAccount, wallet);
+    if (wallet) await Chain.connect(onWalletAccount, wallet, kind);
   } catch (err) {
     $("connectError").textContent = failText(err);
   } finally {
     buttons.forEach(b => b.disabled = false);
   }
 }
-$("passkeyBtn").onclick = () => login(() => Chain.smartWallet());
-$("connectBtn").onclick = () => login(async () => {
+$("passkeyBtn").onclick = () => login("passkey", () => Chain.smartWallet());
+$("connectBtn").onclick = () => login("injected", async () => {
   const wallet = Chain.injectedWallet();
   if (!wallet) {
     const passkey = Chain.smartWalletAvailable() ? "log in with a passkey above, " : "";
@@ -1348,15 +1348,47 @@ function applyProfile() {
 function renderProfile() {
   if (!session) return;
   const p = profile();
-  $("profileTitle").textContent = `Hi ${shownName()}`;
-  $("profileAddress").textContent = isLive ? Chain.account : `@${session}`;
-  const who = isLive ? [["wallet", Chain.account], ["network", NETWORKS[Chain.chainId]?.name]] : [["username", "@" + session]];
-  const rows = [["first name", p.firstName], ["last name", p.lastName], ...who,
-    ["date of birth", p.dob ? `${new Date(p.dob).toLocaleDateString()} (${ageOf(p.dob)})` : ""], ["country", p.country], ["city", p.city]];
-  $("detailsView").innerHTML = rows.map(([k, v]) => `<dt>${k}</dt><dd>${v ? esc(v) : '<span class="muted">not set</span>'}</dd>`).join("");
+  $("profileTitle").textContent = isLive && !p.firstName ? "Your account" : `Hi ${shownName()}`;
+  $("profileAddress").textContent = isLive ? NETWORKS[Chain.chainId]?.name ?? "" : `@${session}`;
+  // Only the details the user filled in; with none, one line and an "Add details" button instead of rows of "not set"
+  const rows = [["first name", p.firstName], ["last name", p.lastName], ...(isLive ? [] : [["username", "@" + session]]),
+    ["date of birth", p.dob ? `${new Date(p.dob).toLocaleDateString()} (${ageOf(p.dob)})` : ""], ["country", p.country], ["city", p.city]]
+    .filter(([, v]) => v);
+  $("detailsView").innerHTML = rows.length ? rows.map(([k, v]) => `<dt>${k}</dt><dd>${esc(v)}</dd>`).join("")
+    : '<p class="muted" style="margin:0;grid-column:1/-1">No details yet. They\'re optional: add your name and the page greets you with it.</p>';
+  $("editDetailsBtn").textContent = rows.length ? "Edit" : "Add details";
   $("presenterToggle").checked = p.presenter;
   $("confirmToggle").checked = p.confirmTx;
+  renderWalletCard();
 }
+
+// Live mode: which wallet, its address (copy, explorer link) and its balances, refreshed with every chain read
+const ETH_FAUCET_URL = "https://portal.cdp.coinbase.com/products/faucet";
+function renderWalletCard() {
+  $("walletCard").classList.toggle("hidden", !isLive || !Chain.account);
+  if (!isLive || !Chain.account) return;
+  const network = NETWORKS[Chain.chainId], s = live.state;
+  $("walletKind").textContent = Chain.walletKind === "passkey" ? "Passkey · Coinbase Smart Wallet" : "Browser wallet";
+  $("walletAddress").textContent = Chain.account;
+  const explorer = $("walletExplorer");
+  explorer.classList.toggle("hidden", !network?.explorer);
+  if (network?.explorer) { explorer.href = `${network.explorer}/address/${Chain.account}`; explorer.textContent = "View on BaseScan ↗"; }
+  const rows = s ? [["test ETH (for gas)", fmt(s.walletEth, 5)], ["mUSDC in your wallet", fmt(s.walletUsdc)], ["mUSDC in the vault", fmt(s.vaultBalance)]]
+                 : [["balances", "loading…"]];
+  $("walletBalances").innerHTML = rows.map(([k, v]) => `<dt>${k}</dt><dd class="num">${v}</dd>`).join("");
+  $("walletHint").innerHTML = s && s.walletEth === 0
+    ? `You have no test ETH, which every transaction needs for gas. Get some for free from a <a href="${ETH_FAUCET_URL}" target="_blank" rel="noopener">Base Sepolia faucet</a> (paste the address above), then get mUSDC in the Money tab.`
+    : "Test network: ETH and mUSDC here have no real value.";
+}
+$("copyAddressBtn").onclick = async () => {
+  try {
+    await navigator.clipboard.writeText(Chain.account);
+    $("copyAddressBtn").textContent = "Copied";
+  } catch {
+    $("copyAddressBtn").textContent = "Copy failed: select it by hand";
+  }
+  setTimeout(() => { $("copyAddressBtn").textContent = "Copy"; }, 1500);
+};
 
 $("fCountry").innerHTML = $("rCountry").innerHTML = '<option value="">choose…</option>' + COUNTRIES.map(c => `<option>${c}</option>`).join("");
 $("profileChip").onclick = () => showTab("profile");
@@ -1482,6 +1514,7 @@ async function refreshLive() {
   renderStats();
   validateRule();
   renderLiveFeeds();
+  if (!$("tab-profile").classList.contains("hidden")) renderWalletCard();
 }
 
 function renderLiveFeeds() {

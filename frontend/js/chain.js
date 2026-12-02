@@ -39,6 +39,7 @@ const Chain = {
   account: null,       // the connected wallet address
   signer: null,
   wallet: null,        // the connected wallet's EIP-1193 provider (an injected wallet such as MetaMask, or a Smart Wallet)
+  walletKind: null,    // "passkey" (Smart Wallet) or "injected"
   tokenDecimals: {},   // asset key -> decimals of its mock token
   profiles: {},        // asset key -> on-chain AssetProfile (limits for the rule editor)
   assetOfId: {},       // asset id (lowercase) -> key
@@ -151,7 +152,7 @@ const Chain = {
 
   // Asks `wallet` (an EIP-1193 provider) for an account on this network. onAccount runs again whenever the user
   // switches accounts.
-  async connect(onAccount, wallet = this.injectedWallet()) {
+  async connect(onAccount, wallet = this.injectedWallet(), kind = "injected") {
     if (!wallet) throw new Revert("NoWallet");
     try {
       await wallet.request({ method: "eth_requestAccounts" });
@@ -160,6 +161,7 @@ const Chain = {
       throw this.decodeError(error);
     }
     this.wallet = wallet;
+    this.walletKind = kind;
     this.signer = await this.walletProvider().getSigner();
     this.account = ethers.getAddress(await this.signer.getAddress());
     if (!wallet.fenaListening && wallet.on) {
@@ -304,9 +306,9 @@ const Chain = {
   async readState(user) {
     const v = this.read.vault, u = this.read.usdc;
     const latestBlock = await this.scanLogs();
-    const [walletUsdc, allowance, vaultBalance, paused, ruleTuple, triggerCount, positionCount, block] = await Promise.all([
+    const [walletUsdc, allowance, vaultBalance, paused, ruleTuple, triggerCount, positionCount, block, walletEth] = await Promise.all([
       u.balanceOf(user), u.allowance(user, this.deployment.vault), v.balanceOf(user), v.isPaused(user), v.getRule(user),
-      v.triggerCount(), v.positionCount(), this.read.provider.getBlock(latestBlock),
+      v.triggerCount(), v.positionCount(), this.read.provider.getBlock(latestBlock), this.read.provider.getBalance(user),
     ]);
     const [ruleRaw, assetIds, watchedAccounts] = [plain(ruleTuple[0]), [...ruleTuple[1]], [...ruleTuple[2]]];
     const hasRule = ruleRaw.agent && ruleRaw.agent !== ZERO_ADDRESS;
@@ -405,7 +407,7 @@ const Chain = {
     const toUsdc = n => Units.unitsToUsdc(n);
     return {
       user, chainNow: Number(block.timestamp), blockNumber: latestBlock,
-      walletUsdc: toUsdc(walletUsdc), allowance: BigInt(allowance),
+      walletUsdc: toUsdc(walletUsdc), walletEth: Number(ethers.formatEther(walletEth)), allowance: BigInt(allowance),
       vaultBalance: toUsdc(vaultBalance), vaultBalanceUnits: BigInt(vaultBalance), paused,
       rule: hasRule ? {
         agent: ruleRaw.agent, buyAmount: toUsdc(ruleRaw.buyAmount), maxPerTrade: toUsdc(ruleRaw.maxPerTrade),

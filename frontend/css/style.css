@@ -228,6 +228,8 @@ tr.totals td { font-weight: 700; border-bottom: 0; }
 .code .edited { background: var(--bad-soft); color: var(--bad); }
 .profile-head { display: flex; gap: 16px; align-items: center; flex-wrap: wrap; }
 .details { display: grid; grid-template-columns: 150px 1fr; gap: 8px 16px; margin: 0; }
+.wallet-address { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin: 4px 0 14px; }
+.wallet-address .mono { overflow-wrap: anywhere; }
 .details dt { color: var(--muted); }
 .details dd { margin: 0; }
 
