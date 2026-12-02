@@ -12,7 +12,7 @@ const clock = ts => new Date(ts).toLocaleTimeString([], { hour: "2-digit", minut
 const dateTime = ts => new Date(ts).toLocaleString([], { weekday: "short", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
 const accountOf = handle => ACCOUNTS.find(a => a.handle === handle);
 const shortName = handle => accountOf(handle).name.split(" ").pop();
-const token = a => ASSETS[a].token;
+const token = a => ASSETS[a]?.token ?? String(a ?? "?"); // an asset this page doesn't list shows by its key
 const assetName = a => ASSETS[a].label.replace(/ \(.*\)/, "").toLowerCase();
 
 // Plain-English sentence for each contract refusal
@@ -55,11 +55,26 @@ const REASONS = {
   StagnationDelayNotOver: "the stagnation wait isn't over yet",
   PriceOutsideStagnationBand: "the price moved too much for a stagnation exit",
   PriceBeforeBuy: "the price was taken before the investment",
-  PriceTooOld: "the signed price is too old, so the market may be closed",
-  NotSignedByAirnode: "it wasn't signed by the expected Airnode (a value was edited, or the key is wrong)",
-  ECDSAInvalidSignature: "the signature isn't a valid signature",
-  ECDSAInvalidSignatureLength: "the signature has the wrong length",
-  ECDSAInvalidSignatureS: "the signature isn't a valid signature",
+  PriceTooOld: "the price was too old, so the market may be closed",
+  // The v2 vault: Pyth prices, unsigned posts, stop-loss
+  InvalidPriceUpdate: "Pyth refused the price update (a value was edited, or it isn't a Pyth update at all)",
+  WrongPriceFeed: "the price update is for a different asset",
+  PriceAlreadyUsed: "this exact price was already used for this asset",
+  PriceNotPositive: "the price isn't above zero",
+  PriceTooUncertain: "Pyth's confidence band was too wide to trust the price",
+  InsufficientFee: "not enough ETH was sent for Pyth's update fee",
+  RefundFailed: "the vault couldn't send back the extra fee",
+  PostOutsideWindow: "the post was too old (over 30 minutes) when it reached the vault",
+  PriceNotFirstAfterPost: "the price wasn't the first one Pyth published after the post",
+  StopLossNotReached: "the price hasn't fallen to your stop-loss line",
+  OwnableInvalidOwner: "only the vault's admin may do that",
+  OwnableUnauthorizedAccount: "only the vault's admin may do that",
+  ReentrancyGuardReentrantCall: "the vault refused a call back into itself",
+  SafeERC20FailedOperation: "a token transfer failed",
+  // Outcomes in the agent's decision log
+  opened: "a price check opened",
+  bought: "bought",
+  expired: "the price check expired without a buy",
   TweetAlreadyUsed: "this post already started a price check for this asset",
   PriceOutsideTweetWindow: "the price wasn't taken within 10 minutes after the post",
   TriggerNotOpen: "the price check is already closed",
@@ -80,6 +95,8 @@ const REASONS = {
   NotConnected: "connect your wallet first",
 };
 const reasonText = e => e.reason ? (REASONS[e.reason] || e.reason) : e.message;
+// A vault error name or decision outcome in plain words, e.g. for the decision log
+const outcomeText = name => REASONS[name] || String(name).replace(/([a-z])([A-Z])/g, "$1 $2").toLowerCase();
 
 // =========================================================
 // Mode: practice reads Mock, live reads the last chain snapshot (see js/chain.js)
@@ -102,6 +119,8 @@ const waitingNow = () => isLive ? (live.state?.triggers ?? []).filter(t => t.sta
 const shortAddress = a => a ? `${a.slice(0, 6)}…${a.slice(-4)}` : "";
 // A wallet cancel is the user's choice, not an error
 const failText = err => err instanceof Cancelled ? "You cancelled in your wallet." : reasonText(err);
+// The demo key signs in the page itself, so no wallet asks anything
+const confirmLabel = () => Chain.walletKind === "demo" ? "Sending…" : "Confirm in your wallet…";
 
 // Everything that ended in a result (Activity shows the latest 5, History shows all)
 const results = []; // { time, ok, text }
@@ -338,10 +357,20 @@ function renderStats() {
 // Live mode: the asset's limits are the vault's on-chain profile; practice mode: the spec's profile in config.js
 function prof(a) {
   const p = isLive && Chain.profiles[a];
-  if (!p) return { trend: ASSETS[a].trend, spike: ASSETS[a].spike, minWait: ASSETS[a].minWait, maxWindow: ASSETS[a].maxWindow, demo: false };
+  if (!p) return { trend: ASSETS[a].trend, spike: ASSETS[a].spike, minWait: ASSETS[a].minWait, maxWindow: ASSETS[a].maxWindow,
+                   stopLoss: MAX_STOP_LOSS, demo: false };
   return { trend: Units.bpsToPct(p.minThresholdBps), spike: Units.bpsToPct(p.maxSpikeCapBps), minWait: Units.secToMin(p.minWait),
-           maxWindow: Units.secToMin(p.maxWindow), demo: p.minWait <= 600 };
+           maxWindow: Units.secToMin(p.maxWindow), stopLoss: Units.bpsToPct(p.maxStopLossBps ?? MAX_STOP_LOSS * 100),
+           demo: p.minWait <= 600 };
 }
+// The limit each value has from the asset's profile, shown next to the slider
+const limitNote = (a, key) => ({
+  trend: `vault limit: at least +${prof(a).trend}%`,
+  spike: `vault limit: at most ${prof(a).spike}%`,
+  minWait: `vault limit: at least ${fmtMin(prof(a).minWait)}`,
+  maxWindow: `vault limit: at most ${fmtMin(prof(a).maxWindow)}`,
+  stopLoss: `vault limit: at most ${prof(a).stopLoss}% (0 = off)`,
+}[key] || "");
 // A deployment with 2-minute demo waits, where minutes matter more than hours
 const demoTimings = () => isLive && Object.keys(Chain.profiles).length > 0 && Object.keys(Chain.profiles).every(a => prof(a).demo);
 // Example prices for the explanations: the last verified price in live mode, never a made-up one
@@ -349,8 +378,8 @@ const px = a => isLive ? (live.state?.lastPrices[a]?.price ?? 100) : Mock.prices
 const priceLine = a => !isLive ? `${token(a)} is at ${fmtPrice(px(a))}`
   : live.state?.lastPrices[a] ? `${token(a)} was last verified at ${fmtPrice(px(a))}` : `At an example price of ${fmtPrice(px(a))}`;
 const vaultFor = () => vaultBalance();
-// Selling by hand needs a fresh signed price: the agent's console serves one (live mode, or the stage driver's price server)
-const sellEndpointReady = () => isLive && live.signedPrices === true;
+// Selling by hand needs a fresh Pyth update, which the agent's API fetches (Hermes's key must not reach a browser)
+const sellEndpointReady = () => isLive && Boolean(NETWORKS[Chain.chainId]?.agentApi);
 const ASSET_SLIDERS = [
   { key: "trend", name: "Minimum price rise", term: "trend threshold", show: v => `+${v}%`,
     range: a => [prof(a).trend, prof(a).trend * 4, 0.5],
@@ -364,23 +393,34 @@ const ASSET_SLIDERS = [
   { key: "maxWindow", name: "Give up after", term: "maximum window", show: fmtMin,
     range: a => prof(a).demo ? [prof(a).minWait + 1, prof(a).maxWindow, 1] : [Math.max(60, prof(a).minWait * 2), prof(a).maxWindow, 10],
     explain: (a, v) => `If the rise hasn't happened within <b>${fmtMin(v)}</b> of the post, the signal expires and nothing is invested. Default ${fmtMin(defaultFor(a, "maxWindow"))}; you can only make it shorter than ${fmtMin(prof(a).maxWindow)}.` },
-  { key: "takeProfit", name: "Sell at a gain of", term: "take profit", show: v => `+${v}%`, range: () => [1, 30, 0.5],
-    explain: (a, v) => `When an investment is up <b>${v}%</b>, it's sold automatically to lock in the gain. Bought at ${fmtPrice(px(a))} → sold at <b>${fmtPrice(px(a) * (1 + v / 100))}</b>.` },
-  { key: "stagnationHours", name: "Sell if nothing happens after", term: "stagnation exit", show: v => `${v} h`, range: () => [1, 72, 1],
-    explain: (a, v) => `If after <b>${v} hours</b> the price has barely moved, the investment is sold so your money isn't stuck.` },
+  { key: "takeProfit", name: "Sell at a gain of", term: "take profit", show: v => v ? `+${v}%` : "off", range: () => [0, 30, 0.5],
+    explain: (a, v) => v ? `When an investment is up <b>${v}%</b>, anyone may sell it to lock in the gain (the agent's keeper does). Bought at ${fmtPrice(px(a))} → sold at <b>${fmtPrice(px(a) * (1 + v / 100))}</b>.`
+      : "<b>Off</b>: a gain is never sold automatically; sell by hand in History." },
+  { key: "stopLoss", name: "Sell at a loss of", term: "stop-loss", show: v => v ? `−${v}%` : "off",
+    range: a => [0, prof(a).stopLoss, 0.5],
+    explain: (a, v) => v ? `When an investment is down <b>${v}%</b>, anyone may sell it, so a loss stays small. The vault itself checks the line: bought at ${fmtPrice(px(a))} → sold at or below <b>${fmtPrice(px(a) * (1 - v / 100))}</b>.`
+      : "<b>Off</b>: a falling investment is never sold automatically; only you can sell it, by hand." },
+  { key: "stagnationHours", name: "Sell if nothing happens after", term: "stagnation exit", show: v => v ? (v < 1 ? `${Math.round(v * 60)} min` : `${+v.toFixed(2)} h`) : "off",
+    range: () => demoTimings() ? [0, 2, 1 / 60] : [0, 72, 1],
+    explain: (a, v) => v ? `If after <b>${v < 1 ? `${Math.round(v * 60)} minutes` : `${+v.toFixed(2)} hours`}</b> the price has barely moved, the investment is sold so your money isn't stuck.`
+      : "<b>Off</b>: an investment that goes nowhere stays open until you sell it." },
   { key: "stagnationBand", name: "\"Barely moved\" means within", term: "stagnation band", show: v => `±${v}%`, range: () => [0.5, 5, 0.5],
     explain: (a, v) => `Within <b>±${v}%</b> of the buying price. Bought at ${fmtPrice(px(a))}: anywhere between ${fmtPrice(px(a) * (1 - v / 100))} and ${fmtPrice(px(a) * (1 + v / 100))}.` },
 ];
 // The budget split sits in the priority list, one slider per asset, all visible together
 const SHARE_SLIDER = { key: "share", name: "Share of the daily budget", term: "budget share", show: v => `${v}%`, range: () => [0, 100, 5],
-  explain: (a, v) => { const cap = vaultFor() * draft.limits.dailyPct.value / 100; return `${token(a)} may use <b>${v}%</b> of your daily limit${cap ? `: up to <b>${fmt(cap * v / 100, 0)} mUSDC</b> a day` : ""}.`; } };
+  explain: (a, v) => `${token(a)} may use <b>${v}%</b> of your daily limit: up to <b>${fmt(draft.limits.dailyLimit.value * v / 100, 0)} mUSDC</b> a day.` };
+// Limits are amounts in mUSDC, exactly as the vault stores them, so a saved rule reads back as it was and stays valid
+// when the balance moves. The usual share of the balance (5% per investment, 20% a day) is advice next to the slider.
+const pctOfVault = v => vaultFor() ? ` (${fmt(v / vaultFor() * 100, 1)}% of your vault)` : "";
+const amountRange = (usual, floor) => () => [10, Math.max(floor, Math.ceil(vaultFor() * usual / 10) * 10), 10];
 const LIMIT_SLIDERS = [
   { key: "buyAmount", name: "Amount per investment", term: "trade size", show: v => `${v} mUSDC`, range: () => [10, 1000, 10],
-    explain: (_, v) => `How much is invested <b>each time</b> both checks pass: <b>${v} mUSDC</b>.` },
-  { key: "maxPerTradePct", name: "Max per investment", term: "max per trade", show: v => `${v}% of vault`, range: () => [1, 5, 0.5],
-    explain: (_, v) => `No single investment can be bigger than <b>${v}%</b> of your vault${vaultFor() ? ` (<b>${fmt(vaultFor() * v / 100)} mUSDC</b> right now)` : ""}. Default 5%; you can only lower it.` },
-  { key: "dailyPct", name: "Max per day", term: "daily limit", show: v => `${v}% of vault`, range: () => [1, 20, 1],
-    explain: (_, v) => `All investments together can't exceed <b>${v}%</b> of your vault per day${vaultFor() ? ` (<b>${fmt(vaultFor() * v / 100)} mUSDC</b> right now)` : ""}. Default 20%; you can only lower it.` },
+    explain: (_, v) => `How much is invested <b>each time</b> both checks pass: <b>${v} mUSDC</b>${pctOfVault(v)}.` },
+  { key: "maxPerTrade", name: "Max per investment", term: "max per trade", show: v => `${v} mUSDC`, range: amountRange(0.05, 1000),
+    explain: (_, v) => `No single investment can be bigger than <b>${v} mUSDC</b>${pctOfVault(v)}. We suggest at most 5% of your vault${vaultFor() ? ` (${fmt(vaultFor() * 0.05, 0)} mUSDC)` : ""}.` },
+  { key: "dailyLimit", name: "Max per day", term: "daily limit", show: v => `${v} mUSDC`, range: amountRange(0.2, 2000),
+    explain: (_, v) => `All investments together can't exceed <b>${v} mUSDC</b> per UTC day${pctOfVault(v)}. We suggest at most 20% of your vault${vaultFor() ? ` (${fmt(vaultFor() * 0.2, 0)} mUSDC)` : ""}.` },
   { key: "cooldownHours", name: "Pause between investments", term: "cooldown", show: v => v < 1 ? `${Math.round(v * 60)} min` : `${+v.toFixed(2)} h`,
     range: () => demoTimings() ? [0, 2, 1 / 60] : [24, 72, 1],
     explain: (_, v) => demoTimings()
@@ -397,28 +437,40 @@ function defaultFor(asset, key) {
     const base = Math.floor(100 / draft.assets.length / 5) * 5;
     return base + (asset === draft.assets[0] ? 100 - base * draft.assets.length : 0);
   }
+  if (key === "stopLoss") return Math.min(SELL_DEFAULTS.stopLoss, prof(asset).stopLoss);
+  // Demo deployments sell a stagnant position after 10 minutes, as shared/asset-profiles.json's demoOverrides do
+  if (key === "stagnationHours" && prof(asset).demo) return 10 / 60;
   if (key in SELL_DEFAULTS) return SELL_DEFAULTS[key];
   // Demo deployments: the spec's stage timings, 2 min -> 10 min, within the profile
   if (key === "maxWindow" && prof(asset).demo) return Math.min(prof(asset).maxWindow, DEMO_TIMING.maxWindow);
   return prof(asset)[key];
 }
+// New rules start from the usual share of the vault: 5% per investment, 20% a day (rounded to 10 mUSDC)
 function limitDefault(key) {
-  if (key === "buyAmount") return 50;
+  const balance = vaultFor(), round10 = x => Math.max(10, Math.floor(x / 10) * 10);
+  if (key === "buyAmount") return balance ? Math.min(50, round10(balance * LIMIT_DEFAULTS.maxPerTradePct / 100)) : 50;
+  if (key === "maxPerTrade") return balance ? round10(balance * LIMIT_DEFAULTS.maxPerTradePct / 100) : 500;
+  if (key === "dailyLimit") return balance ? round10(balance * LIMIT_DEFAULTS.dailyPct / 100) : 2000;
   if (key === "cooldownHours" && demoTimings()) return 1 / 60;
   return LIMIT_DEFAULTS[key];
 }
 for (const s of LIMIT_SLIDERS) draft.limits[s.key] = { value: limitDefault(s.key), confirmed: false };
 
+// A value outside the slider's usual range (such as one read back from the chain) widens the range instead of being
+// clamped: a clamp would silently change a saved rule on the next save. The vault's checks still catch a value the
+// profile doesn't allow, in validateRule.
 function sliderHtml(scope, s, entry, asset) {
-  const [min, max, step] = s.range(asset);
-  const v = Math.min(max, Math.max(min, entry.value));
-  entry.value = v;
+  let [min, max, step] = s.range(asset);
+  const v = Number(entry.value);
+  if (v < min) min = v;
+  if (v > max) max = v;
   const p = max > min ? (v - min) / (max - min) * 100 : 100;
+  const note = asset && scope !== "limits" ? limitNote(asset, s.key) : "";
   return `<div class="slider ${entry.confirmed ? "" : "unconfirmed"}" data-scope="${scope}" data-key="${s.key}">
-    <div class="slider-top"><div><div class="label">${s.name}</div><div class="term">${s.term}</div></div>
+    <div class="slider-top"><div><div class="label">${s.name}</div><div class="term">${s.term}${note ? ` · <span class="limit-note">${note}</span>` : ""}</div></div>
       <span class="value">${s.show(v)}</span>
       <button class="tick" title="confirm this value" aria-label="confirm ${s.name}">✓</button></div>
-    <input type="range" min="${min}" max="${max}" step="${step}" value="${v}" style="--p:${p}%" aria-label="${s.name}">
+    <input type="range" min="${min}" max="${max}" step="any" data-step="${step}" value="${v}" style="--p:${p}%" aria-label="${s.name}">
     <div class="slider-explain">${s.explain(asset, v)}</div></div>`;
 }
 
@@ -446,15 +498,19 @@ $("priorityList").onclick = e => {
   validateRule();
 };
 
+// Live mode offers only what the vault allows: assets with a profile, accounts it lets rules watch
+const offeredAssets = () => isLive && live.ready ? Object.keys(ASSETS).filter(k => Chain.profiles[k]) : Object.keys(ASSETS);
+const watchableHere = handle => !isLive || !live.ready || Chain.watchable.includes(handle);
 function renderRuleBuilder() {
   $("accountPicker").innerHTML = ACCOUNTS.map(acc => {
     const overlap = acc.assets.filter(a => draft.assets.includes(a));
     const never = draft.assets.length && !overlap.length ? "<div class=\"never\">none of this person's assets are in your rule, so their posts can't start anything</div>" : "";
+    const blocked = watchableHere(acc.handle) ? "" : "<div class=\"never\">this vault doesn't let rules watch this account</div>";
     return `<label><div><div class="name">${acc.name}</div>
-      <div class="meta">@${acc.handle} · ${acc.role} · moves ${acc.assets.map(token).join(", ")}</div>${never}</div>
-      <input type="checkbox" value="${acc.handle}" ${draft.accounts.includes(acc.handle) ? "checked" : ""} aria-label="watch ${acc.name}"></label>`;
+      <div class="meta">@${acc.handle} · ${acc.role} · moves ${acc.assets.map(token).join(", ")}</div>${never}${blocked}</div>
+      <input type="checkbox" value="${acc.handle}" ${draft.accounts.includes(acc.handle) ? "checked" : ""} ${blocked && !draft.accounts.includes(acc.handle) ? "disabled" : ""} aria-label="watch ${acc.name}"></label>`;
   }).join("");
-  $("assetPicker").innerHTML = Object.keys(ASSETS).map(k =>
+  $("assetPicker").innerHTML = offeredAssets().map(k =>
     `<label title="${ASSETS[k].label}"><input type="checkbox" value="${k}" ${draft.assets.includes(k) ? "checked" : ""}>${token(k)}</label>`).join("");
   renderPriority();
   renderConditions();
@@ -505,7 +561,10 @@ function onSliderInput(e) {
   const entry = entryFor(box);
   if (e.target.type === "range") {
     const s = SLIDER_BY_KEY[box.dataset.key], scope = box.dataset.scope;
-    entry.value = Number(e.target.value);
+    // step="any" keeps an off-grid saved value as it is until the user moves the slider; then it snaps to the step
+    const step = Number(e.target.dataset.step) || 1, base = s.range(scope === "limits" ? null : scope)[0];
+    const snapped = base + Math.round((Number(e.target.value) - base) / step) * step;
+    entry.value = Math.min(+e.target.max, Math.max(+e.target.min, Number(snapped.toFixed(6))));
     box.querySelector(".value").textContent = s.show(entry.value);
     box.querySelector(".slider-explain").innerHTML = s.explain(scope === "limits" ? null : scope, entry.value);
     const min = +e.target.min, max = +e.target.max;
@@ -544,9 +603,11 @@ function plainDraft() {
     limits: Object.fromEntries(LIMIT_SLIDERS.map(s => [s.key, draft.limits[s.key].value])),
   };
 }
-const ruleCtx = () => ({ deployment: Chain.deployment, requestHashes: Chain.requestHashes, vaultBalance: vaultBalance(),
-                         agent: NETWORKS[Chain.chainId]?.agent, profiles: Chain.profiles });
+const ruleCtx = () => ({ deployment: Chain.deployment, vaultBalance: vaultBalance(), agent: NETWORKS[Chain.chainId]?.agent,
+                         profiles: Chain.profiles, watchable: Chain.watchable, handles: ACCOUNTS.map(a => a.handle) });
 
+// The page asks no more than the vault does: equal minimum and maximum rise, and shares below 100%, are allowed, so a
+// rule saved by any other tool (the agent's set-rule script, say) can always be opened and saved again
 function validateRule() {
   const errors = [];
   let total = 0, confirmed = 0, shareSum = 0;
@@ -556,23 +617,28 @@ function validateRule() {
     count(draft.perAsset[a].share);
     const p = draft.perAsset[a];
     shareSum += p.share.value;
-    if (p.minWait.value >= p.maxWindow.value) errors.push(`${token(a)}: "check the price after" must be shorter than "give up after"`);
-    if (p.trend.value >= p.spike.value) errors.push(`${token(a)}: the minimum rise must be below the maximum rise`);
+    if (p.minWait.value > p.maxWindow.value) errors.push(`${token(a)}: "check the price after" is after "give up after"`);
+    if (p.trend.value > p.spike.value) errors.push(`${token(a)}: the minimum rise is above the maximum rise`);
   }
+  shareSum = Math.round(shareSum * 100) / 100;
   LIMIT_SLIDERS.forEach(s => count(draft.limits[s.key]));
   if (!draft.accounts.length) errors.push("pick at least one person to watch");
   if (!draft.assets.length) errors.push("pick at least one asset");
-  if (draft.assets.length && shareSum !== 100) errors.push(`budget shares add up to ${shareSum}%, they need to make 100%`);
+  if (draft.assets.length && shareSum > 100) errors.push(`budget shares add up to ${shareSum}%, at most 100%`);
+  const l = draft.limits;
+  if (l.buyAmount.value > l.maxPerTrade.value) errors.push(`the amount per investment is above your max per investment (${fmt(l.maxPerTrade.value)} mUSDC)`);
   if (isLive) {
-    if (!Chain.account) errors.push("connect your wallet first");
+    if (!Chain.account) errors.push("log in first");
     else if (draft.assets.length && draft.accounts.length) {
       // The vault's own setRule checks, so a refusal shows here and not in the wallet
       for (const e of Units.validateRule(plainDraft(), ruleCtx())) if (!errors.includes(e)) errors.push(e);
     }
-  } else {
-    const maxTrade = Mock.vault * draft.limits.maxPerTradePct.value / 100;
-    if (Mock.vault && draft.limits.buyAmount.value > maxTrade) errors.push(`the amount per investment is above your max per investment (${fmt(maxTrade)} mUSDC)`);
   }
+  const advice = draft.assets.length ? Units.ruleAdvice(plainDraft(), { vaultBalance: vaultBalance() }) : [];
+  if (draft.assets.length && shareSum < 100) advice.push(`${fmt(100 - shareSum, 0)}% of the daily limit is given to no asset, so it stays unused`);
+  if (draft.loadWarning) advice.unshift(draft.loadWarning);
+  $("ruleAdvice").textContent = advice.length ? `Note: ${advice.join(" · ")}.` : "";
+  renderRuleImpact();
 
   // Name every asset that still has unconfirmed values, so none gets forgotten
   const todo = draft.assets.filter(a => !assetConfirmed(a));
@@ -586,7 +652,7 @@ function validateRule() {
     b.classList.toggle("todo", !done);
   });
 
-  if ($("shareTotal")) $("shareTotal").innerHTML = `total <b class="mono ${shareSum === 100 ? "gain" : "loss"}">${shareSum}%</b> of the daily limit ${shareSum === 100 ? "✓" : "· must be 100%"}`;
+  if ($("shareTotal")) $("shareTotal").innerHTML = `total <b class="mono ${shareSum === 100 ? "gain" : shareSum < 100 ? "" : "loss"}">${shareSum}%</b> of the daily limit ${shareSum === 100 ? "✓" : shareSum < 100 ? "· the rest stays unused" : "· at most 100%"}`;
   $("confirmCount").textContent = `${confirmed} of ${total} values confirmed.`;
   $("ruleErrors").textContent = errors.join(" · ");
   $("saveRuleBtn").disabled = errors.length > 0 || confirmed < total;
@@ -605,15 +671,34 @@ function renderSentence() {
     const p = draft.perAsset[a];
     return `${token(a)} +${p.trend.value}% to +${p.spike.value}% between ${fmtMin(p.minWait.value)} and ${fmtMin(p.maxWindow.value)} after the post`;
   }).join("; ");
-  const l = draft.limits, balance = vaultBalance();
-  const perTrade = balance ? `${fmt(balance * l.maxPerTradePct.value / 100, 0)} mUSDC` : `${l.maxPerTradePct.value}% of the vault`;
-  const daily = balance ? `${fmt(balance * l.dailyPct.value / 100, 0)} mUSDC` : `${l.dailyPct.value}% of the vault`;
+  const l = draft.limits;
   const order = draft.assets.length > 1 ? ` If a post fits several assets, they're served in this order: ${draft.assets.map(token).join(" → ")}.` : "";
-  // The vault stores the limits as amounts, fixed when the rule was saved
-  const saved = isLive && live.state?.rule;
-  const stale = saved && (Math.abs(saved.dailyLimit - balance * l.dailyPct.value / 100) >= 1 || Math.abs(saved.maxPerTrade - balance * l.maxPerTradePct.value / 100) >= 1);
-  const note = stale ? ` <span class="muted">Saved on-chain: at most ${fmt(saved.maxPerTrade, 0)} mUSDC per investment and ${fmt(saved.dailyLimit, 0)} mUSDC a day. Your balance changed since, so save again to scale them.</span>` : "";
-  $("ruleSentence").innerHTML = `When <em>${esc(who)}</em> posts something the AI links to one of your assets and the signed price then rises (${esc(ranges)}), the vault invests <em>${l.buyAmount.value} mUSDC</em>, at most <em>${perTrade}</em> per investment and <em>${daily}</em> a day.${esc(order)} Nothing else can move your money.${note}`;
+  const exits = draft.assets.map(a => {
+    const p = draft.perAsset[a], parts = [];
+    if (p.takeProfit.value) parts.push(`at +${p.takeProfit.value}%`);
+    if (p.stopLoss.value) parts.push(`at −${p.stopLoss.value}%`);
+    return parts.length ? `${token(a)} ${parts.join(" or ")}` : null;
+  }).filter(Boolean);
+  const sells = exits.length ? ` It sells ${exits.join("; ")}.` : "";
+  $("ruleSentence").innerHTML = `When <em>${esc(who)}</em> posts something the AI links to one of your assets and Pyth's price then rises (${esc(ranges)}), the vault invests <em>${fmt(l.buyAmount.value, 0)} mUSDC</em>, at most <em>${fmt(l.maxPerTrade.value, 0)} mUSDC</em> per investment and <em>${fmt(l.dailyLimit.value, 0)} mUSDC</em> a day.${esc(sells)}${esc(order)} Nothing else can move your money.`;
+}
+
+// Before saving over a rule: what the change does to open price checks and open positions (IVault.setRule)
+function renderRuleImpact() {
+  const s = isLive ? live.state : null;
+  const openChecks = isLive ? (s?.triggers ?? []).filter(t => t.status === "open") : Mock.triggers.filter(t => t.status === "pending");
+  const openPositions = openPositionsNow();
+  if (!hasRule() || (!openChecks.length && !openPositions.length)) { $("ruleImpact").innerHTML = ""; return; }
+  const dropped = openChecks.filter(t => !draft.assets.includes(t.asset)).map(t => token(t.asset));
+  const lines = [];
+  if (openChecks.length) {
+    lines.push(`<b>${openChecks.length} open price check${openChecks.length > 1 ? "s" : ""}</b> keep their first price and are judged under the new rule from the next check on: the new minimum and maximum rise, wait and window apply.` +
+      (dropped.length ? ` ${[...new Set(dropped)].join(", ")} ${dropped.length > 1 ? "are" : "is"} no longer in your rule, so ${dropped.length > 1 ? "those checks" : "that check"} can't buy and will expire.` : ""));
+  }
+  if (openPositions.length) {
+    lines.push(`<b>${openPositions.length} open position${openPositions.length > 1 ? "s" : ""}</b> keep the take-profit, stop-loss and stagnation exit they were bought with. The new values apply to future buys only.`);
+  }
+  $("ruleImpact").innerHTML = `<b>If you save this change:</b><ul>${lines.map(l => `<li>${l}</li>`).join("")}</ul>`;
 }
 
 // Runs a wallet action with the button showing what is happening; restores it afterwards
@@ -635,7 +720,7 @@ async function saveRuleLive() {
   const plain = plainDraft(), ctx = ruleCtx();
   const errors = Units.validateRule(plain, ctx);
   if (errors.length) { $("ruleErrors").textContent = errors.join(" · "); return; }
-  await busy($("saveRuleBtn"), "Confirm in your wallet…", async () => {
+  await busy($("saveRuleBtn"), confirmLabel(), async () => {
     await Chain.send("Save rule", "vault", "setRule", Units.ruleToContract(plain, ctx));
     live.loadedRuleFor = Chain.account; // the saved rule is what the editor shows
     $("saveRuleBtn").textContent = "Saved ✓ · save changes";
@@ -647,7 +732,8 @@ $("saveRuleBtn").onclick = () => {
   if (isLive) return saveRuleLive();
   if (!ask("Save this rule on-chain?")) return;
   const perAsset = {};
-  for (const a of draft.assets) perAsset[a] = Object.fromEntries(ASSET_SLIDERS.map(s => [s.key, draft.perAsset[a][s.key].value]));
+  // With the budget share: Mock checks each asset's share of the daily limit
+  for (const a of draft.assets) perAsset[a] = Object.fromEntries([...ASSET_SLIDERS, SHARE_SLIDER].map(s => [s.key, draft.perAsset[a][s.key].value]));
   Mock.setRule({ // practice; live mode saves through saveRuleLive()
     assets: [...draft.assets],
     accounts: [...draft.accounts],
@@ -662,7 +748,7 @@ $("saveRuleBtn").onclick = () => {
 $("pauseBtn").onclick = async () => {
   if (!isLive) { Mock.setPaused(!Mock.paused); renderStats(); return; }
   const pausing = !rulePaused();
-  await busy($("pauseBtn"), "Confirm in your wallet…", async () => {
+  await busy($("pauseBtn"), confirmLabel(), async () => {
     await Chain.send(pausing ? "Pause rule" : "Resume rule", "vault", "setPaused", [pausing]);
     await refreshLive();
   }, err => { $("ruleErrors").textContent = failText(err); });
@@ -698,7 +784,7 @@ async function moneyActionLive(kind, exactUnits) {
   try { units = exactUnits ?? Units.usdcToUnits(input.value.trim() || "0"); } catch { error.textContent = "Enter an amount in mUSDC."; return; }
   if (units <= 0n) { error.textContent = `${reasonText({ reason: "ZeroAmount" })}.`; return; }
   const shown = `${fmt(Units.unitsToUsdc(units))} mUSDC`;
-  await busy($(kind + "Btn"), "Confirm in your wallet…", async () => {
+  await busy($(kind + "Btn"), confirmLabel(), async () => {
     if (kind === "deposit") {
       const twoSteps = live.state.allowance < units;
       if (twoSteps) {
@@ -734,7 +820,7 @@ function moneyAction(kind) {
 }
 $("depositBtn").onclick = () => moneyAction("deposit");
 // MockUSDC's mint is public on purpose: it is the testnet faucet
-$("faucetBtn").onclick = () => busy($("faucetBtn"), "Confirm in your wallet…", async () => {
+$("faucetBtn").onclick = () => busy($("faucetBtn"), confirmLabel(), async () => {
   $("depositError").textContent = "";
   await Chain.send("Get test mUSDC", "usdc", "mint", [Chain.account, Units.usdcToUnits(10000)]);
   await refreshLive();
@@ -881,7 +967,7 @@ function triggerCardLive(t) {
   } else if (now > t.closesAt) {
     state = `${fmtPrice(t.p0)} · the window closed at ${clock(t.closesAt * 1000)}`;
     badge = '<span class="badge info">window closed</span>';
-    button = live.expiring.has(t.id) ? '<div class="row"><button class="btn small" disabled>Confirm in your wallet…</button></div>'
+    button = live.expiring.has(t.id) ? `<div class="row"><button class="btn small" disabled>${confirmLabel()}</button></div>`
       : `<div class="row"><button class="btn small" data-expire="${esc(t.id)}">Close it (expire)</button></div>`;
   } else {
     state = `${fmtPrice(t.p0)} · ${now < t.opensAt ? `price checked from ${clock(t.opensAt * 1000)} (${until(t.opensAt - now)})` : "window open"}, until ${clock(t.closesAt * 1000)} (${until(t.closesAt - now)})`;
@@ -927,7 +1013,7 @@ function renderLiveActivity() {
 
 function renderNextStepLive() {
   const s = live.state, network = NETWORKS[Chain.chainId];
-  const wireDesk = network?.agentConsole ? `<a class="btn" href="${esc(network.agentConsole)}" target="_blank" rel="noopener">Open the agent's Wire Desk</a>` : "";
+  const wireDesk = network?.agentApi ? `<a class="btn" href="${esc(network.agentApi)}" target="_blank" rel="noopener">Open the agent's Wire Desk</a>` : "";
   const open = (s?.triggers ?? []).filter(t => t.status === "open").sort((a, b) => b.t0 - a.t0)[0];
   let text, buttons = wireDesk;
   if (!Chain.account) {
@@ -959,14 +1045,14 @@ function renderNextStepLive() {
 // console can't be reached.
 const agentPosts = new Map(); // tweet id -> { text, verdicts }
 function followAgentConsole() {
-  const base = NETWORKS[Chain.chainId]?.agentConsole;
+  const base = NETWORKS[Chain.chainId]?.agentApi;
   if (!base || typeof EventSource === "undefined") return;
   const take = event => {
     if (event.kind === "post.seen") agentPosts.set(event.postId, { ...agentPosts.get(event.postId), text: event.text });
     if (event.kind === "post.classified") agentPosts.set(event.postId, { ...agentPosts.get(event.postId), verdicts: event.results });
   };
   fetch(`${base}/api/state`).then(r => r.json()).then(state => {
-    live.signedPrices = state.signedPrices === true;
+    live.priceUpdates = state.priceUpdates === true;
     state.events.forEach(take);
     renderLiveFeeds();
     let opened = false;
@@ -1025,7 +1111,7 @@ Mock.forceMarketOpen = $("forceOpen").checked; // on by default in practice mode
 // =========================================================
 // Live: the chain's positions in the shape this tab draws. An open position is valued at the last price the vault
 // verified for its asset, labelled with its time; the page never makes a price up.
-const SELL_WORDS = { Manual: "sold by hand", TakeProfit: "take profit", Stagnation: "stagnation exit" };
+const SELL_WORDS = { Manual: "sold by hand", TakeProfit: "take profit", Stagnation: "stagnation exit", StopLoss: "stop-loss" };
 const livePositionView = p => ({
   id: Number(p.id), asset: p.asset, qty: p.amount, entry: p.entryPrice, cost: p.cost, open: p.isOpen,
   openedAt: p.openedAt * 1000, exit: p.exit, proceeds: p.proceeds, soldAt: p.soldAt ? p.soldAt * 1000 : null,
@@ -1098,28 +1184,52 @@ const txLink = (label, hash) => {
   const url = Chain.explorerTx(hash);
   return `<div>${label}: ${url ? `<a href="${esc(url)}" target="_blank" rel="noopener">${esc(hash)}</a>` : esc(hash)}</div>`;
 };
-// Selling by hand in two steps: fetch a signed price and show it, then send the sale at that price. The state lives
-// outside the table, which redraws on every poll.
+// Selling by hand in two steps: get a fresh Pyth update, let the vault check it and show its price and the mUSDC it
+// pays, then sell with that update and Pyth's fee. The state lives outside the table, which redraws on every poll.
 const selling = { positionId: null, stage: null, quote: null, error: "" };
+// A quote older than this is fetched again before selling: the vault refuses a price older than the profile's
+// maxPriceAge (5 minutes), and the wallet may sit open for a while
+const QUOTE_MAX_AGE_SEC = 120;
+const exitsLine = p => {
+  const e = p.live?.exits;
+  if (!e) return "";
+  const parts = [];
+  if (e.takeProfitBps) parts.push(`take profit at +${Units.bpsToPct(e.takeProfitBps)}% (${fmtPrice(p.entry * (1 + e.takeProfitBps / 10000))})`);
+  if (e.stopLossBps) parts.push(`stop-loss at −${Units.bpsToPct(e.stopLossBps)}% (${fmtPrice(p.entry * (1 - e.stopLossBps / 10000))})`);
+  if (e.stagnationDelay) parts.push(`stagnation exit after ${fmtMin(Math.round(e.stagnationDelay / 60))} within ±${Units.bpsToPct(e.stagnationBandBps)}%`);
+  return parts.length ? `<p class="muted small">Exits it was bought with (a later rule change doesn't move them): ${parts.join(" · ")}. Anyone may sell at these, so the agent's keeper does.</p>`
+    : '<p class="muted small">It was bought with no automatic exits: only you can sell it.</p>';
+};
 function sellControlsLive(p) {
   if (!p.open) return "";
-  const keeper = "Sold automatically by the keeper at take profit or after the stagnation delay";
   if (!sellEndpointReady()) {
-    return `<div class="buttons" style="margin-top:14px"><button class="btn small" disabled title="${keeper}">Sell now</button></div>
-      <p class="muted small">${keeper}. Selling by hand needs a signed price from the agent's console, and it has none to give right now.</p>`;
+    return `${exitsLine(p)}<div class="buttons" style="margin-top:14px"><button class="btn small" disabled>Sell now</button></div>
+      <p class="muted small">Selling by hand needs a fresh Pyth price, which this page gets from the agent's API, and this network has none configured.</p>`;
   }
   const s = selling.positionId === p.id ? selling : {};
   if (s.stage === "quoted" || s.stage === "sending") {
-    const value = p.qty * s.quote.price, sending = s.stage === "sending" ? "disabled" : "";
-    return `<div class="sell-quote">Signed price <b class="mono">${fmtPrice(s.quote.price)}</b>, signed at ${clock(s.quote.signedAt * 1000)}:
-      about ${fmt(value)} mUSDC back, ${fmtSigned(value - p.cost)} on what you invested.
-      <div class="buttons" style="margin-top:10px"><button class="btn small primary" data-sell-confirm="${p.id}" ${sending}>${sending ? "Confirm in your wallet…" : "Sell at this price"}</button>
+    const q = s.quote, sending = s.stage === "sending" ? "disabled" : "";
+    return `${exitsLine(p)}<div class="sell-quote">The vault checked Pyth's price <b class="mono">${fmtPrice(q.price)}</b>, published ${clock(q.priceTime * 1000)}:
+      you get <b>${fmt(q.proceeds)} mUSDC</b> back, ${fmtSigned(q.proceeds - p.cost)} on what you invested. Pyth's fee: ${q.fee} wei of ETH (anything extra comes back).
+      <div class="buttons" style="margin-top:10px"><button class="btn small primary" data-sell-confirm="${p.id}" ${sending}>${sending ? confirmLabel() : "Sell at this price"}</button>
       <button class="btn small" data-sell-cancel="${p.id}" ${sending}>Cancel</button></div></div>`;
   }
   const fetching = s.stage === "fetching";
-  return `<div class="buttons" style="margin-top:14px"><button class="btn small primary" data-sell="${p.id}" ${fetching ? "disabled" : ""}>${fetching ? "Getting a signed price…" : "Sell now at a fresh signed price"}</button></div>
+  return `${exitsLine(p)}<div class="buttons" style="margin-top:14px"><button class="btn small primary" data-sell="${p.id}" ${fetching ? "disabled" : ""}>${fetching ? "Getting a fresh price…" : "Sell now"}</button></div>
     ${s.error ? `<div class="error">${esc(s.error)}</div>` : ""}`;
 }
+
+// A fresh Pyth update for the position's asset, checked by the vault itself: its price and what the DEX pays for it
+async function sellQuote(p) {
+  const { updates } = await Chain.fetchPriceUpdate(p.asset);
+  const checked = await Chain.checkPrice(p.asset, updates);
+  const units = Units.sellQuote(p.live.amountUnits, checked.priceWei, Chain.tokenDecimals[p.asset] ?? 18);
+  return { updates, ...checked, proceeds: Units.unitsToUsdc(units), fetchedAt: Date.now() };
+}
+
+const sellFailText = err => err instanceof AgentError ? `Couldn't get a fresh price from the agent: ${err.message}.`
+  : err instanceof Revert && err.reason === "PriceTooOld" ? `The vault refused the price: ${reasonText(err)}. A stock or oil position can only be sold while its market is open.`
+  : `Sell refused: ${failText(err)}`;
 
 async function quoteSell(id) {
   const p = positionsNow().find(x => x.id === id);
@@ -1127,26 +1237,27 @@ async function quoteSell(id) {
   Object.assign(selling, { positionId: id, stage: "fetching", quote: null, error: "" });
   renderInvestments();
   try {
-    const res = await fetch(`${NETWORKS[Chain.chainId].agentConsole}/api/signed-price?asset=${encodeURIComponent(p.asset)}`);
-    const body = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(body.error || `the agent's console answered ${res.status}`);
-    selling.quote = { response: body.response, price: Units.signedPriceValue(body.response), signedAt: Number(body.response.timestamp) };
+    selling.quote = await sellQuote(p);
     selling.stage = "quoted";
   } catch (err) {
-    Object.assign(selling, { stage: null, error: `Couldn't get a signed price: ${err.message}` });
+    Object.assign(selling, { stage: null, error: sellFailText(err) });
   }
   renderInvestments();
 }
 
 async function confirmSell(id) {
+  const p = positionsNow().find(x => x.id === id);
   selling.stage = "sending";
   renderInvestments();
   try {
-    await Chain.send("Sell", "vault", "sell", [BigInt(id), SELL_REASON.indexOf("Manual"), Units.signedResponseToContract(selling.quote.response)]);
+    // A quote that sat on screen may have gone stale for the vault: fetch a new one rather than send a refusal
+    if ((Date.now() - selling.quote.fetchedAt) / 1000 > QUOTE_MAX_AGE_SEC) selling.quote = await sellQuote(p);
+    const q = selling.quote;
+    await Chain.send("Sell", "vault", "sell", [BigInt(id), SELL_REASON.indexOf("Manual"), q.updates], { value: q.fee });
     Object.assign(selling, { positionId: null, stage: null, quote: null, error: "" });
     await refreshLive();
   } catch (err) {
-    Object.assign(selling, { stage: null, quote: null, error: `Sell refused: ${failText(err)}` });
+    Object.assign(selling, { stage: null, quote: null, error: sellFailText(err) });
   }
   renderInvestments();
 }
@@ -1158,12 +1269,12 @@ function detailHtmlLive(p) {
     <p class="story">${storyOfLive(p)}</p>
     <ul class="steps">
       ${t ? `<li>${clock(t.postTime)} · post ${esc(t.tweetId)} from @${esc(t.account || "?")} opened price check ${esc(t.id)}</li>
-      <li>signed price ${fmtPrice(t.p0)}, taken ${clock(t.t0 * 1000)}</li>
-      <li>signed price ${fmtPrice(p.entry)} checked by the vault: signer, request, freshness, range and limits all passed</li>` : ""}
+      <li>Pyth price ${fmtPrice(t.p0)}, published ${clock(t.t0 * 1000)}: the first after the post</li>
+      <li>Pyth price ${fmtPrice(p.entry)} checked by the vault: signatures, feed, freshness, confidence, range and limits all passed</li>` : ""}
       <li>${clock(p.openedAt)} · swapped ${fmt(p.cost)} mUSDC for ${fmt(p.qty, 4)} ${token(p.asset)}</li>
       ${p.open ? "" : `<li>${clock(p.soldAt)} · ${esc(p.sellReason)} at ${fmtPrice(p.exit)}</li>`}
     </ul>
-    <div class="proof">proof · price signer ${esc(profile.airnode || "?")}
+    <div class="proof">proof · Pyth feed ${esc(profile.priceId || "?")}
       ${txLink("price check opened", t?.openTx)}${txLink("bought", t?.confirmTx)}${txLink("sold", p.live.sellTx)}</div>
     ${sell}
   </td></tr>`;
@@ -1240,7 +1351,7 @@ function renderBlocked() {
     $("blockedList").innerHTML = (expired.length ? expired.map(t => `<div class="item"><div class="meta">${t.expiredAt ? clock(t.expiredAt * 1000) : ""}</div>
       Price check ${esc(t.id)} for ${token(t.asset)} expired: the signed price didn't confirm +${Units.bpsToPct(t.thresholdBps)}% in time. Nothing was invested.</div>`).join("")
       : '<p class="muted small">No price check has expired.</p>') +
-      `<p class="muted small">Refused transactions leave no record on-chain; the agent's <a href="${esc(NETWORKS[Chain.chainId]?.agentConsole || "#")}" target="_blank" rel="noopener">Wire Desk</a> lists every refusal with its reason.</p>`;
+      `<p class="muted small">Refused transactions leave no record on-chain; the agent's <a href="${esc(NETWORKS[Chain.chainId]?.agentApi || "#")}" target="_blank" rel="noopener">Wire Desk</a> lists every refusal with its reason.</p>`;
     return;
   }
   const blocked = results.filter(r => !r.ok);
@@ -1294,38 +1405,62 @@ function submitResponse(r, label) {
   }
 }
 // Only a revert is the vault saying no; anything else, such as an RPC that didn't answer, says nothing about the response
-async function checkOnVault(r, label, asset) {
+async function checkOnVault(updates, label, asset, expected) {
+  const vs = got => expected && expected !== got ? ` <span class="badge warn">expected ${esc(expected)}</span>` : "";
   try {
-    const { price, priceTime } = await Chain.checkPrice(asset, r);
-    addTamperResult(`<span class="badge ok">accepted</span> ${esc(label)}: the vault verified ${esc(asset)} at ${fmtPrice(price)}, taken ${clock(priceTime * 1000)}. Nothing moved.`);
+    const { price, priceTime } = await Chain.checkPrice(asset, updates);
+    addTamperResult(`<span class="badge ok">accepted</span> ${esc(label)}: the vault verified ${esc(asset)} at ${fmtPrice(price)}, published ${clock(priceTime * 1000)}. Nothing moved.${vs("accepted")}`);
   } catch (err) {
-    if (err instanceof Revert) addTamperResult(`<span class="badge bad">blocked</span> ${esc(label)}: ${esc(reasonText(err))}. The vault answered <code>${esc(err.reason)}</code>.`);
+    if (err instanceof Revert) addTamperResult(`<span class="badge bad">blocked</span> ${esc(label)}: ${esc(reasonText(err))}. The vault answered <code>${esc(err.reason)}</code>.${vs(err.reason)}`);
     else addTamperResult(`<span class="badge">not checked</span> ${esc(label)}: this never got a verdict from the vault (${esc(err.shortMessage || err.message)}).`);
   }
 }
-document.querySelectorAll("#tamperButtons .btn").forEach(btn => btn.onclick = async () => {
+// Practice: the browser model's forgeries
+document.querySelectorAll("#tamperButtons .btn").forEach(btn => btn.onclick = () => {
   const kind = btn.dataset.kind;
-  if (!isLive) {
-    const r = Mock.tamper(kind);
-    showResponse(r, kind);
-    return submitResponse(r, btn.textContent);
-  }
-  try {
-    await live.loading;
-    const response = await Chain.tamperCase(kind);
-    showResponse(response, kind);
-    await checkOnVault(response, btn.textContent, "ETH");
-  } catch (err) {
-    addTamperResult(`<span class="badge">not checked</span> ${esc(btn.textContent)}: ${esc(err.message)}.`);
-  }
+  const r = Mock.tamper(kind);
+  showResponse(r, kind);
+  submitResponse(r, btn.textContent);
 });
+
+// Live: the agent's tamper set (a real fresh Pyth update and forgeries of it), each sent to the vault's checkPrice.
+// The verdict is the vault's own; the agent's "expected" answer is shown next to it, so a mismatch is visible.
+let tamperCases = [];
+const shortHex = hex => hex.length > 74 ? `${hex.slice(0, 40)}…${hex.slice(-30)} (${(hex.length - 2) / 2} bytes)` : hex;
+function showUpdate(update) {
+  $("tamperJson").textContent = JSON.stringify(update.map(shortHex), null, 2);
+}
+async function runTamperCase(c) {
+  showUpdate(c.update);
+  const label = `${c.name}${c.how ? ` (${c.how})` : ""}`;
+  await checkOnVault(c.update, label, "ETH", c.expected); // every case of the set is checked as an ETH price
+}
+$("loadTamperBtn").onclick = () => busy($("loadTamperBtn"), "Asking the agent…", async () => {
+  await live.loading;
+  if (!live.ready) throw new Error("the vault isn't loaded");
+  $("tamperStatus").textContent = "";
+  tamperCases = await Chain.tamperSet("ETH");
+  $("liveTamperButtons").innerHTML = tamperCases.map((c, i) =>
+    `<button class="btn ${c.expected === "accepted" ? "primary" : ""}" data-case="${i}">${esc(c.name)}</button>`).join("") +
+    '<button class="btn" id="runAllTamperBtn">Run all</button>';
+  $("tamperStatus").textContent = `ETH update fetched ${clock(Date.now())}. Pyth prices go stale for the vault after a few minutes; reload the page for a fresh set.`;
+}, err => { $("tamperStatus").textContent = `Couldn't get the tamper set: ${err.message}.`; });
+$("liveTamperButtons").addEventListener("click", async e => {
+  const one = e.target.closest("[data-case]");
+  if (one) return runTamperCase(tamperCases[+one.dataset.case]);
+  if (e.target.id === "runAllTamperBtn") for (const c of tamperCases) await runTamperCase(c);
+});
+
 $("judgeSubmitBtn").onclick = () => {
   let r;
   try { r = JSON.parse($("judgeJson").value); } catch { return alert("That isn't valid JSON."); }
+  if (isLive) {
+    if (!Units.isPriceUpdate(r)) return alert('A Pyth update is a JSON list of hex strings, like ["0x504e4155…"].');
+    showUpdate(r);
+    return checkOnVault(r, "pasted update", $("judgeAsset").value);
+  }
   if (typeof r.signature !== "string") return alert("The response needs a signature field.");
-  if (isLive && typeof r.data !== "string") return alert("The response's data must be the exact text the Airnode signed, as a string.");
   showResponse(r);
-  if (isLive) return checkOnVault(r, "pasted response", $("judgeAsset").value);
   submitResponse(r, "pasted response");
 };
 
@@ -1476,6 +1611,7 @@ Chain.onTransaction = ({ label, hash, url, stage }) => {
 };
 
 // A rule saved on-chain fills the editor once per account, with every value marked as confirmed
+// The saved rule, exactly as the vault holds it, into the editor: every value pre-filled and confirmed
 function loadRuleIntoDraft(state) {
   const r = Units.contractToRule(state.onchainRule, ruleCtx());
   draft.assets = r.assets.filter(a => ASSETS[a]);
@@ -1490,6 +1626,10 @@ function loadRuleIntoDraft(state) {
   draft.current = draft.assets[0] || null;
   renderRuleBuilder();
   $("saveRuleBtn").textContent = "Saved ✓ · save changes";
+  // Parts of the saved rule this page can't show would be dropped by a save: say so instead of hiding it
+  const lost = [...r.unknownAccounts.map(() => "an account this page doesn't list"), ...r.assets.filter(a => !ASSETS[a])];
+  draft.loadWarning = lost.length ? `your saved rule also has ${lost.join(", ")}; saving from this page removes ${lost.length > 1 ? "them" : "it"}` : null;
+  validateRule();
 }
 
 let refreshing = false;
@@ -1535,15 +1675,15 @@ async function vaultStory() {
       const key = Chain.assetOfId[String(a.assetId).toLowerCase()];
       assets.set(String(a.triggerId), key);
       counts.checks++;
-      html = `<span class="badge info">price check</span> Check ${esc(a.triggerId)} opened for ${esc(token(key))}: <a href="https://x.com/i/status/${esc(a.tweetId)}" target="_blank" rel="noopener">a signed post</a> and a signed starting price of ${fmtPrice(Units.priceFromWei(a.p0))}.`;
+      html = `<span class="badge info">price check</span> Check ${esc(a.triggerId)} opened for ${esc(token(key))}: <a href="https://x.com/i/status/${esc(a.tweetId)}" target="_blank" rel="noopener">a post</a> and the first Pyth price after it, ${fmtPrice(Units.priceFromWei(a.p0))}.`;
     } else if (name === "TriggerConfirmed") {
       counts.buys++;
-      html = `<span class="badge ok">bought</span> Check ${esc(a.triggerId)} passed: the vault bought ${esc(token(assets.get(String(a.triggerId))))} at the signed price ${fmtPrice(Units.priceFromWei(a.p1))} for ${fmtPrice(Units.unitsToUsdc(a.quoteIn))} mUSDC.`;
+      html = `<span class="badge ok">bought</span> Check ${esc(a.triggerId)} passed: the vault bought ${esc(token(assets.get(String(a.triggerId))))} at the Pyth price ${fmtPrice(Units.priceFromWei(a.p1))} for ${fmtPrice(Units.unitsToUsdc(a.quoteIn))} mUSDC.`;
     } else if (name === "TriggerExpired") {
-      html = `<span class="badge warn">expired</span> Check ${esc(a.triggerId)} closed: the signed price never confirmed the move, so nothing was bought.`;
+      html = `<span class="badge warn">expired</span> Check ${esc(a.triggerId)} closed: Pyth's price never confirmed the move, so nothing was bought.`;
     } else if (name === "PositionSold") {
       counts.sales++;
-      html = `<span class="badge ok">sold</span> Position ${esc(a.positionId)} sold (${esc(SELL_REASON[Number(a.reason)])}) at the signed price ${fmtPrice(Units.priceFromWei(a.price))} for ${fmtPrice(Units.unitsToUsdc(a.quoteOut))} mUSDC.`;
+      html = `<span class="badge ok">sold</span> Position ${esc(a.positionId)} sold (${esc(SELL_WORDS[SELL_REASON[Number(a.reason)]] || SELL_REASON[Number(a.reason)])}) at the Pyth price ${fmtPrice(Units.priceFromWei(a.price))} for ${fmtPrice(Units.unitsToUsdc(a.quoteOut))} mUSDC.`;
     }
     if (html) lines.push({ html, blockNumber, txHash });
   }
@@ -1595,7 +1735,7 @@ function onWalletAccount(address) {
 async function startLive() {
   document.querySelectorAll(".live-only").forEach(el => el.classList.remove("hidden"));
   document.querySelectorAll(".practice-only").forEach(el => el.classList.add("hidden"));
-  $("judgeJson").placeholder = '{"requestHash":"0x…","timestamp":"1793000000","data":"{\\"price\\":3400,\\"updatedAt\\":1793000000000}","signature":"0x…"}';
+  $("judgeJson").placeholder = '["0x504e41550100000003b801000000040d00…"]';
   renderModeChip();
   // Settles to null or the load error, so the Connect button can wait on it without throwing
   live.loading = Chain.load().then(() => null, err => err);

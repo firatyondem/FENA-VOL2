@@ -61,46 +61,38 @@
 
     // The vault's asset id: keccak256 of the asset's key, as Deploy.s.sol registers it
     assetIdOf: symbol => ethers.keccak256(ethers.toUtf8Bytes(symbol)),
+    // The vault's account id: keccak256 of the lower-case X handle (agent/src/sources/posts.ts accountIdOf)
+    accountIdOf: handle => ethers.keccak256(ethers.toUtf8Bytes(String(handle).toLowerCase())),
     // An X id is a Snowflake: its top bits are milliseconds since the X epoch
     tweetTimeMs: id => Number((BigInt(id) >> 22n) + X_EPOCH_MS),
 
-    // A signed response (as the agent serves it) to the vault's SignedResponse struct: the data goes as the exact UTF-8
-    // bytes the Airnode signed, the timestamp as a uint256
-    signedResponseToContract: r => ({
-      requestHash: r.requestHash,
-      timestamp: BigInt(r.timestamp),
-      data: ethers.hexlify(ethers.toUtf8Bytes(r.data)),
-      signature: r.signature,
-    }),
-    // The price inside a signed price response, for display only: the vault reads the signed bytes itself
-    signedPriceValue: r => {
-      const price = Number(JSON.parse(r.data).price);
-      if (!Number.isFinite(price) || price <= 0) throw new Error("The signed response holds no price");
+    // A Pyth price as the agent's /api/price-update lists it ({ price, expo } with price as a decimal string), for
+    // display only: the vault reads the update's bytes itself
+    pythPriceValue: p => {
+      const price = Number(p?.price) * 10 ** Number(p?.expo);
+      if (!Number.isFinite(price) || price <= 0) throw new Error("the update holds no price");
       return price;
     },
+    // A price update as the vault takes it: a non-empty list of 0x hex strings
+    isPriceUpdate: u => Array.isArray(u) && u.length > 0 && u.every(x => typeof x === "string" && /^0x([0-9a-fA-F]{2})+$/.test(x)),
+
+    // What the mock DEX pays for `assetIn` asset units at an 18-decimal `price` (IMockDEX: rounded down)
+    sellQuote: (assetIn, price, assetDecimals) =>
+      (BigInt(assetIn) * BigInt(price) * 10n ** BigInt(usdcDecimals)) / (10n ** BigInt(assetDecimals) * 10n ** BigInt(PRICE_DECIMALS)),
   };
 
   // ---------- Rule mapping ----------
   // A plain draft: { assets: [key], accounts: [handle], perAsset: { key: { trend, spike, minWait, maxWindow,
-  // takeProfit, stagnationHours, stagnationBand, share } }, limits: { buyAmount, maxPerTradePct, dailyPct,
-  // cooldownHours } }, in the page's units (%, minutes, hours, mUSDC).
-  // ctx: { deployment: { assetIds }, requestHashes: { posts }, vaultBalance (mUSDC), agent, profiles?: { key: on-chain
-  // AssetProfile } }
-
-  // Freezes the percent-of-vault limits into absolute amounts, as the vault stores them
-  function absoluteLimits(draft, ctx) {
-    const l = draft.limits;
-    const balance = Units.usdcToUnits(ctx.vaultBalance || 0);
-    return {
-      buyAmount: Units.usdcToUnits(l.buyAmount),
-      maxPerTrade: (balance * BigInt(Units.pctToBps(l.maxPerTradePct))) / 10000n,
-      dailyLimit: (balance * BigInt(Units.pctToBps(l.dailyPct))) / 10000n,
-    };
-  }
+  // takeProfit, stopLoss, stagnationHours, stagnationBand, share } }, topics: { key: [topic] },
+  // limits: { buyAmount, maxPerTrade, dailyLimit, cooldownHours } }, in the page's units (%, minutes, hours, mUSDC).
+  // The limits are amounts, as the vault stores them, so a saved rule reads back exactly and stays valid when the vault
+  // balance moves.
+  // ctx: { deployment: { assetIds }, agent, profiles?: { key: on-chain AssetProfile }, watchable?: [handle],
+  // vaultBalance? (mUSDC, only for advice) }
 
   // IVault.setRule's five arguments, the same as agent/src/chain/setup.ts sends
   Units.ruleToContract = function (draft, ctx) {
-    const limits = absoluteLimits(draft, ctx);
+    const l = draft.limits;
     const assetIds = draft.assets.map(a => {
       const id = ctx.deployment.assetIds[a];
       if (!id) throw new Error(`${a} is not deployed on this network`);
@@ -113,29 +105,30 @@
         spikeCapBps: Units.pctToBps(p.spike),
         minWait: Units.minToSec(p.minWait),
         maxWindow: Units.minToSec(p.maxWindow),
-        cooldown: Units.hoursToSec(draft.limits.cooldownHours),
+        cooldown: Units.hoursToSec(l.cooldownHours),
         budgetShareBps: Units.pctToBps(p.share),
         takeProfitBps: Units.pctToBps(p.takeProfit),
         stagnationBandBps: Units.pctToBps(p.stagnationBand),
         stagnationDelay: Units.hoursToSec(p.stagnationHours),
+        stopLossBps: Units.pctToBps(p.stopLoss ?? 0),
       };
     });
     const topics = draft.assets.map(a => (draft.topics && draft.topics[a] ? draft.topics[a] : []).join(", "));
-    const watched = draft.accounts.map(h => {
-      const post = ctx.requestHashes.posts[h];
-      if (!post) throw new Error(`@${h} is not a watchable account`);
-      return post.requestHash;
-    });
-    return [{ agent: ctx.agent, ...limits }, assetIds, assetRules, topics, watched];
+    const watched = draft.accounts.map(Units.accountIdOf);
+    const rule = {
+      agent: ctx.agent,
+      buyAmount: Units.usdcToUnits(l.buyAmount),
+      maxPerTrade: Units.usdcToUnits(l.maxPerTrade),
+      dailyLimit: Units.usdcToUnits(l.dailyLimit),
+    };
+    return [rule, assetIds, assetRules, topics, watched];
   };
 
-  // An on-chain rule back into a plain draft. Limits that the vault stores in mUSDC come back as a percent of the
-  // current vault balance, so they move when the balance moves.
+  // An on-chain rule back into a plain draft. `handles` are the accounts the page knows; an account id that none of
+  // them hashes to is dropped (and reported in `unknownAccounts`).
   Units.contractToRule = function (onchain, ctx) {
     const keyOf = Object.fromEntries(Object.entries(ctx.deployment.assetIds).map(([k, id]) => [id.toLowerCase(), k]));
-    const handleOf = Object.fromEntries(Object.entries(ctx.requestHashes.posts).map(([h, p]) => [p.requestHash.toLowerCase(), h]));
-    const balance = Units.usdcToUnits(ctx.vaultBalance || 0);
-    const pctOf = amount => (balance > 0n ? Number((BigInt(amount) * 10000n) / balance) / 100 : 0);
+    const handleOf = Object.fromEntries((ctx.handles || []).map(h => [Units.accountIdOf(h).toLowerCase(), h]));
     const assets = [], perAsset = {}, topics = {};
     onchain.assetIds.forEach((id, i) => {
       const key = keyOf[String(id).toLowerCase()];
@@ -145,26 +138,29 @@
       perAsset[key] = {
         trend: Units.bpsToPct(r.thresholdBps), spike: Units.bpsToPct(r.spikeCapBps),
         minWait: Units.secToMin(r.minWait), maxWindow: Units.secToMin(r.maxWindow),
-        takeProfit: Units.bpsToPct(r.takeProfitBps), stagnationHours: Units.secToHours(r.stagnationDelay),
+        takeProfit: Units.bpsToPct(r.takeProfitBps), stopLoss: Units.bpsToPct(r.stopLossBps ?? 0),
+        stagnationHours: Units.secToHours(r.stagnationDelay),
         stagnationBand: Units.bpsToPct(r.stagnationBandBps), share: Units.bpsToPct(r.budgetShareBps),
       };
       topics[key] = String((onchain.topics || [])[i] || "").split(",").map(t => t.trim()).filter(Boolean);
     });
     const first = onchain.assetRules[0];
+    const accounts = [], unknownAccounts = [];
+    for (const h of onchain.watchedAccounts) {
+      const handle = handleOf[String(h).toLowerCase()];
+      if (handle) accounts.push(handle); else unknownAccounts.push(String(h));
+    }
     return {
       assets,
-      accounts: onchain.watchedAccounts.map(h => handleOf[String(h).toLowerCase()]).filter(Boolean),
+      accounts,
+      unknownAccounts,
       perAsset,
       topics,
       limits: {
         buyAmount: Units.unitsToUsdc(onchain.rule.buyAmount),
-        maxPerTradePct: pctOf(onchain.rule.maxPerTrade),
-        dailyPct: pctOf(onchain.rule.dailyLimit),
-        cooldownHours: first ? Units.secToHours(first.cooldown) : 0,
-      },
-      absolute: {
         maxPerTrade: Units.unitsToUsdc(onchain.rule.maxPerTrade),
         dailyLimit: Units.unitsToUsdc(onchain.rule.dailyLimit),
+        cooldownHours: first ? Units.secToHours(first.cooldown) : 0,
       },
       agent: onchain.rule.agent,
     };
@@ -175,22 +171,30 @@
     const errors = [];
     const zero = /^0x0{40}$/i;
     if (!ctx.agent || zero.test(ctx.agent)) errors.push("this network has no agent address configured, so no rule can name one");
-    if (!(Number(ctx.vaultBalance) > 0)) errors.push("deposit first: the limits are a share of your vault balance");
     if (!draft.assets.length) errors.push("pick at least one asset");
     if (!draft.accounts.length) errors.push("pick at least one person to watch");
     if (new Set(draft.assets).size !== draft.assets.length) errors.push("an asset is in the rule twice");
     if (new Set(draft.accounts).size !== draft.accounts.length) errors.push("an account is watched twice");
-    const limits = absoluteLimits(draft, ctx);
-    if (limits.buyAmount <= 0n) errors.push("the amount per investment must be above 0");
-    else if (Number(ctx.vaultBalance) > 0 && limits.buyAmount > limits.maxPerTrade) {
-      errors.push(`the amount per investment is above your max per investment (${Units.unitsToUsdc(limits.maxPerTrade)} mUSDC)`);
+    let buy, maxTrade, daily;
+    try {
+      buy = Units.usdcToUnits(draft.limits.buyAmount);
+      maxTrade = Units.usdcToUnits(draft.limits.maxPerTrade);
+      daily = Units.usdcToUnits(draft.limits.dailyLimit);
+    } catch {
+      errors.push("the amounts must be numbers");
+      return errors;
     }
+    if (buy <= 0n) errors.push("the amount per investment must be above 0");
+    else if (buy > maxTrade) errors.push(`the amount per investment is above your max per investment (${Units.unitsToUsdc(maxTrade)} mUSDC)`);
+    if (daily < buy) errors.push("the daily limit is below one investment, so nothing could ever be bought");
     let shares = 0;
     for (const a of draft.assets) {
       const p = draft.perAsset[a];
       shares += Units.pctToBps(p.share);
       if (Units.pctToBps(p.trend) > Units.pctToBps(p.spike)) errors.push(`${a}: the minimum rise is above the maximum rise`);
       if (Units.minToSec(p.minWait) > Units.minToSec(p.maxWindow)) errors.push(`${a}: "check the price after" is after "give up after"`);
+      const stop = Units.pctToBps(p.stopLoss ?? 0);
+      if (stop < 0 || stop >= 10000) errors.push(`${a}: the stop-loss must be between 0 and 100%`);
       const profile = ctx.profiles && ctx.profiles[a];
       if (profile) {
         const looser = [];
@@ -198,13 +202,26 @@
         if (Units.pctToBps(p.spike) > Number(profile.maxSpikeCapBps)) looser.push(`maximum rise above ${Units.bpsToPct(profile.maxSpikeCapBps)}%`);
         if (Units.minToSec(p.minWait) < Number(profile.minWait)) looser.push(`wait shorter than ${Units.secToMin(profile.minWait)} min`);
         if (Units.minToSec(p.maxWindow) > Number(profile.maxWindow)) looser.push(`window longer than ${Units.secToMin(profile.maxWindow)} min`);
+        if (profile.maxStopLossBps !== undefined && stop > Number(profile.maxStopLossBps)) looser.push(`stop-loss above ${Units.bpsToPct(profile.maxStopLossBps)}%`);
         if (looser.length) errors.push(`${a} is looser than its profile allows: ${looser.join(", ")}`);
       }
       if (ctx.deployment && !ctx.deployment.assetIds[a]) errors.push(`${a} is not deployed on this network`);
     }
     if (shares > 10000) errors.push(`budget shares add up to ${shares / 100}%, at most 100%`);
-    for (const h of draft.accounts) if (ctx.requestHashes && !ctx.requestHashes.posts[h]) errors.push(`@${h} is not a watchable account`);
+    if (ctx.watchable) for (const h of draft.accounts) if (!ctx.watchable.includes(h)) errors.push(`@${h} is not a watchable account on this vault`);
     return errors;
+  };
+
+  // Plain-English advice that the vault does not enforce: limits far above the usual share of the balance
+  Units.ruleAdvice = function (draft, ctx) {
+    const advice = [];
+    const balance = Number(ctx.vaultBalance) || 0;
+    if (!(balance > 0)) advice.push("your vault is empty: deposit in the Money tab, or nothing can be invested");
+    else {
+      if (Number(draft.limits.maxPerTrade) > balance * 0.05 + 1e-9) advice.push(`max per investment is above 5% of your vault (${(balance * 0.05).toFixed(2)} mUSDC)`);
+      if (Number(draft.limits.dailyLimit) > balance * 0.2 + 1e-9) advice.push(`the daily limit is above 20% of your vault (${(balance * 0.2).toFixed(2)} mUSDC)`);
+    }
+    return advice;
   };
 
   root.Units = Units;

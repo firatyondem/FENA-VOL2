@@ -30,7 +30,7 @@
   <!-- ===== Hero ===== -->
   <section class="hero">
     <div>
-      <span class="eyebrow">powered by signed AirnodeHub data</span>
+      <span class="eyebrow">powered by Pyth's signed prices</span>
       <h1>The AI proposes.<br><span>The contract decides.</span></h1>
     </div>
     <p>Set your rule once. An agent watches market-moving posts, but nothing is invested unless a signed price trend confirms it. Two checks, one decision.</p>
@@ -100,6 +100,8 @@
           <h3>Your rule in one sentence</h3>
           <p class="sentence" id="ruleSentence"></p>
           <p class="small"><span class="muted" id="confirmCount"></span> <span class="error" id="ruleErrors"></span></p>
+          <p class="muted small" id="ruleAdvice" role="status"></p>
+          <div class="impact" id="ruleImpact" role="status"></div>
           <div class="buttons">
             <button class="btn primary" id="saveRuleBtn" disabled>Confirm &amp; save rule</button>
             <button class="btn" id="pauseBtn" disabled>Pause rule</button>
@@ -257,8 +259,12 @@
     <section class="panel hidden" id="tab-tamper">
       <div class="explain"><b>For judges.</b> This page proves the contract can't be tricked. Each button sends signed price data to the contract: the first is real and fresh and must be accepted; the others are faked in one way each and must be blocked before any money moves. You can also paste your own signed response.</div>
       <div class="explain practice-only"><b>Practice mode: this tab is a simulation.</b> It runs the practice model of the contract in your browser. Open live mode to test the deployed vault.</div>
-      <div class="explain live-only hidden"><b>This tab asks the deployed vault.</b> Every result below comes from its read-only <code>checkPrice</code>, the same check each buy and sell runs. It needs no wallet and no gas, and nothing can move. The buttons fetch a fresh signed price straight from Nodary and fake it here in your browser; a pasted response goes straight to the vault. <code>npm run tamper-demo</code> in <code>agent/</code> does the same from a terminal. The replay check belongs to a buy, so <code>forge test</code> in <code>contracts/</code> covers it.</div>
-      <div class="card">
+      <div class="explain live-only hidden"><b>This tab asks the deployed vault.</b> Every result below comes from its read-only <code>checkPrice</code>, the same check each buy and sell runs. It needs no wallet and no gas, and nothing can move. The agent fetches a real, fresh Pyth price update and builds each forgery from it (Pyth's price service needs an API key, which must not reach a browser); your browser sends each one to the vault and shows its answer. A pasted update goes straight to the vault. <code>npm run tamper-demo</code> in <code>agent/</code> does the same from a terminal. The replay check belongs to a buy, so <code>forge test</code> in <code>contracts/</code> covers it.</div>
+      <div class="card live-only hidden">
+        <div class="buttons" id="liveTamperButtons"><button class="btn primary" id="loadTamperBtn">Get a fresh Pyth update and its forgeries</button></div>
+        <p class="muted small" id="tamperStatus" style="margin-bottom:0"></p>
+      </div>
+      <div class="card practice-only">
         <div class="buttons" id="tamperButtons">
           <button class="btn primary" data-kind="valid">Real, fresh response</button>
           <button class="btn" data-kind="edited">1 · One value edited</button>
@@ -270,13 +276,13 @@
       </div>
       <div class="grid2 even" style="margin-top:16px">
         <div class="card">
-          <h2>Response sent</h2>
+          <h2>Price data sent</h2>
           <pre class="code" id="tamperJson">Click a button above.</pre>
-          <p class="muted small">Paste your own signed response:</p>
+          <p class="muted small"><span class="practice-only">Paste your own signed response:</span><span class="live-only hidden">Paste your own Pyth update, as a JSON list of hex strings (Hermes's <code>binary.data</code> with <code>0x</code> in front):</span></p>
           <textarea id="judgeJson" placeholder='{"requestHash":"0x…","timestamp":1793000000,"data":{"price":3400},"signature":"0x…"}'></textarea>
           <label class="muted small live-only hidden" style="display:block;margin-top:10px">Check it as the price of
             <select id="judgeAsset">
-              <option>ETH</option><option>BTC</option><option>DOGE</option><option>OIL</option><option>TSLA</option>
+              <option>ETH</option><option>BTC</option><option>DOGE</option><option>OIL</option><option>TSLA</option><option>SPY</option>
             </select>
           </label>
           <button class="btn" id="judgeSubmitBtn" style="margin-top:10px">Submit pasted response</button>

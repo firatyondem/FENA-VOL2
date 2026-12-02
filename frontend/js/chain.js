@@ -8,10 +8,17 @@ class Cancelled extends Error {
   constructor() { super("You cancelled in your wallet"); this.reason = "UserRejected"; }
 }
 class LoadError extends Error {}
+// The agent's API didn't answer, or refused: says nothing about the vault
+class AgentError extends Error {
+  constructor(message, { status, cause } = {}) { super(message, { cause }); this.status = status; }
+}
 
 const ZERO_ADDRESS = "0x0000000000000000000000000000000000000000";
 const TRIGGER_STATUS = ["none", "open", "confirmed", "expired"];
-const SELL_REASON = ["Manual", "TakeProfit", "Stagnation"];
+const SELL_REASON = ["Manual", "TakeProfit", "Stagnation", "StopLoss"]; // IVault.SellReason, in order
+// eth_call's sender for the read-only checkPrice: it is given the update fee for that one call (a state override), as
+// the agent's own checkPrice does, so the tamper test needs no wallet and no ETH
+const CHECKER = "0x00000000000000000000000000000000000C4ec7";
 const TOKEN_ABI = ["function decimals() view returns (uint8)", "function symbol() view returns (string)"];
 const LOG_CHUNK = 2000;
 
@@ -34,16 +41,17 @@ const Chain = {
   chainId: Number(new URLSearchParams(location.search).get("chain") || DEFAULT_CHAIN_ID),
   network: null,
   deployment: null,
-  requestHashes: null,
   read: {},            // { provider, vault, usdc } over the network's RPC
   account: null,       // the connected wallet address
   signer: null,
   wallet: null,        // the connected wallet's EIP-1193 provider (an injected wallet such as MetaMask, or a Smart Wallet)
-  walletKind: null,    // "passkey" (Smart Wallet) or "injected"
+  walletKind: null,    // "passkey" (Smart Wallet), "injected" or "demo" (a throwaway key in this browser)
   tokenDecimals: {},   // asset key -> decimals of its mock token
   profiles: {},        // asset key -> on-chain AssetProfile (limits for the rule editor)
   assetOfId: {},       // asset id (lowercase) -> key
-  handleOfAccount: {}, // watched-account request hash (lowercase) -> X handle
+  handleOfAccount: {}, // account id, keccak256 of the lower-case handle (lowercase hex) -> X handle
+  watchable: [],       // the handles of config.js's ACCOUNTS that the vault lets rules watch
+  exitsCache: new Map(), // position id -> the exits it was bought with (getPositionExits; they never change)
   logs: [],            // every vault event since the deployment, parsed, oldest first
   scannedTo: null,
   blockTimes: new Map(),
@@ -51,7 +59,7 @@ const Chain = {
 
   explorerTx(hash) { return this.network?.explorer ? `${this.network.explorer}/tx/${hash}` : null; },
 
-  // Fetches the deployment, ABIs and request hashes, and reads what never changes: decimals and asset profiles
+  // Fetches the deployment and ABIs, and reads what never changes: decimals, asset profiles and watchable accounts
   async load() {
     this.network = NETWORKS[this.chainId];
     if (!this.network) throw new LoadError(`No network ${this.chainId} in config.js.`);
@@ -60,14 +68,17 @@ const Chain = {
       if (!response.ok) throw new LoadError(`Missing ${path.replace("../", "")}. Deploy first, or switch to practice mode.`);
       return response.json();
     };
-    const [deployment, vaultAbi, usdcAbi, requestHashes] = await Promise.all([
+    const [deployment, vaultAbi, usdcAbi] = await Promise.all([
       fetchJson(`../shared/deployments/${this.chainId}.json`),
       fetchJson("../shared/deployments/abi/Vault.json"),
       fetchJson("../shared/deployments/abi/MockUSDC.json"),
-      fetchJson("../shared/deployments/request-hashes.json"),
     ]);
+    // Deploy.s.sol writes the Pyth address since v2; a file without one belongs to the hackathon's Airnode vault, whose
+    // functions this page no longer speaks
+    if (!deployment.pyth) {
+      throw new LoadError(`The vault on ${this.network.name} is still the hackathon's Airnode vault. This page needs the v2 (Pyth) vault: deploy it with contracts/script/Deploy.s.sol.`);
+    }
     this.deployment = deployment;
-    this.requestHashes = requestHashes;
     this.abis = { vault: vaultAbi, usdc: usdcAbi };
     const provider = new ethers.JsonRpcProvider(this.network.rpc, this.chainId, { staticNetwork: true });
     this.read = {
@@ -76,7 +87,7 @@ const Chain = {
       usdc: new ethers.Contract(deployment.usdc, usdcAbi, provider),
     };
     this.assetOfId = Object.fromEntries(Object.entries(deployment.assetIds).map(([k, id]) => [id.toLowerCase(), k]));
-    this.handleOfAccount = Object.fromEntries(Object.entries(requestHashes.posts).map(([h, p]) => [p.requestHash.toLowerCase(), h]));
+    this.handleOfAccount = Object.fromEntries(ACCOUNTS.map(a => [Units.accountIdOf(a.handle).toLowerCase(), a.handle]));
 
     try {
       await provider.getBlockNumber();
@@ -85,17 +96,22 @@ const Chain = {
     }
     const decimals = await this.read.usdc.decimals().catch(() => 6);
     Units.setUsdcDecimals(decimals);
-    const keys = Object.keys(deployment.assets);
+    // Only assets the page can show (config.js ASSETS); the deployment may hold more
+    const keys = Object.keys(deployment.assets).filter(key => ASSETS[key]);
     await Promise.all(keys.map(async key => {
       const token = new ethers.Contract(deployment.assets[key], TOKEN_ABI, provider);
       this.tokenDecimals[key] = Number(await token.decimals().catch(() => 18));
       const profile = plain(await this.read.vault.getAssetProfile(deployment.assetIds[key]));
+      if (!profile.token || profile.token === ZERO_ADDRESS) return; // not registered on this vault
       this.profiles[key] = {
-        token: profile.token, airnode: profile.airnode,
+        token: profile.token, priceId: profile.priceId,
         minThresholdBps: Number(profile.minThresholdBps), maxSpikeCapBps: Number(profile.maxSpikeCapBps),
         minWait: Number(profile.minWait), maxWindow: Number(profile.maxWindow), maxPriceAge: Number(profile.maxPriceAge),
+        maxConfBps: Number(profile.maxConfBps), maxStopLossBps: Number(profile.maxStopLossBps),
       };
     }));
+    const watchable = await Promise.all(ACCOUNTS.map(a => this.read.vault.isWatchableAccount(Units.accountIdOf(a.handle)).catch(() => false)));
+    this.watchable = ACCOUNTS.filter((_, i) => watchable[i]).map(a => a.handle);
   },
 
   async switchNetwork(wallet) {
@@ -179,6 +195,20 @@ const Chain = {
     return this.account;
   },
 
+  // The live demo: a throwaway key that lives only in this browser, signing locally over the page's own RPC. No wallet
+  // opens, so nothing to cancel; the NonceManager keeps quick successive sends (approve, then deposit) in order.
+  connectDemoKey(privateKey, onAccount) {
+    const key = new ethers.Wallet(privateKey, this.read.provider);
+    this.wallet = null;
+    this.walletKind = "demo";
+    this.signer = new ethers.NonceManager(key);
+    this.account = ethers.getAddress(key.address);
+    onAccount(this.account);
+    return this.account;
+  },
+  newDemoKey() { return ethers.Wallet.createRandom().privateKey; },
+  isPrivateKey(key) { return typeof key === "string" && /^0x[0-9a-fA-F]{64}$/.test(key); },
+
   // A wallet or contract error as Cancelled, a Revert named after the contract's custom error, or the error itself
   decodeError(error) {
     if (error instanceof Revert || error instanceof Cancelled) return error;
@@ -195,18 +225,19 @@ const Chain = {
     return error;
   },
 
-  // Simulates, sends from the wallet and waits for one confirmation. target is "vault" or "usdc".
-  async send(label, target, method, args) {
+  // Simulates, sends from the wallet and waits for one confirmation. target is "vault" or "usdc"; overrides may carry
+  // a `value` for the payable functions that take a Pyth update.
+  async send(label, target, method, args, overrides = {}) {
     if (!this.signer) throw new Revert("NotConnected");
     const contract = this.read[target];
     try {
-      await contract.getFunction(method).staticCall(...args, { from: this.account });
+      await contract.getFunction(method).staticCall(...args, { ...overrides, from: this.account });
     } catch (error) {
       throw this.decodeError(error);
     }
     let tx;
     try {
-      tx = await contract.connect(this.signer).getFunction(method)(...args);
+      tx = await contract.connect(this.signer).getFunction(method)(...args, overrides);
     } catch (error) {
       throw this.decodeError(error);
     }
@@ -221,44 +252,83 @@ const Chain = {
     }
   },
 
-  // Asks the deployed vault to run its price checks on a signed response: no wallet, no gas, nothing moves. Resolves with
-  // the price it read and when the source took it, or throws a Revert named after the vault's error.
-  async checkPrice(asset, response) {
+  // The wei Pyth charges for an update (per price inside it, not per bytes entry), as the vault reports it
+  async updateFee(updates) {
     try {
-      const [price, priceTime] = await this.read.vault.checkPrice(this.deployment.assetIds[asset], Units.signedResponseToContract(response));
-      return { price: Units.priceFromWei(price), priceTime: Number(priceTime) };
+      return BigInt(await this.read.vault.updateFee(updates));
     } catch (error) {
       throw this.decodeError(error);
     }
   },
 
-  // A fresh signed price straight from Nodary: free, and it needs neither a wallet nor the agent
-  async fetchSignedPrice(asset) {
-    const response = await fetch(NODARY_URL, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(this.requestHashes.prices[asset].request),
-    });
-    if (!response.ok) throw new Error(`Nodary answered ${response.status}`);
-    return response.json();
+  // Asks the deployed vault to run its price checks on a Pyth update: no wallet, no gas, nothing moves. It runs as an
+  // eth_call from CHECKER, which a state override gives the fee for this call only. Resolves with the price it read and
+  // when Pyth published it, or throws a Revert named after the vault's error.
+  async checkPrice(asset, updates) {
+    const assetId = this.deployment.assetIds[asset];
+    const fee = await this.updateFee(updates);
+    const vault = this.read.vault;
+    const data = vault.interface.encodeFunctionData("checkPrice", [assetId, updates]);
+    const call = { from: CHECKER, to: this.deployment.vault, data, value: ethers.toQuantity(fee) };
+    let raw;
+    try {
+      raw = await this.read.provider.send("eth_call", [call, "latest", { [CHECKER]: { balance: ethers.toQuantity(fee + 10n ** 18n) } }]);
+    } catch (error) {
+      const decoded = this.decodeError(error);
+      if (decoded instanceof Revert || !this.account) throw decoded;
+      // An RPC without state overrides: ask again from the connected wallet, which pays nothing for an eth_call
+      try {
+        raw = await this.read.provider.call({ ...call, from: this.account, value: fee });
+      } catch (retryError) {
+        throw this.decodeError(retryError);
+      }
+    }
+    const [price, publishTime] = vault.interface.decodeFunctionResult("checkPrice", raw);
+    return { price: Units.priceFromWei(price), priceWei: BigInt(price), priceTime: Number(publishTime), fee };
   },
 
-  // One button of the tamper test: a real fresh ETH response, or one forgery of it built here in the browser
-  async tamperCase(kind) {
-    if (kind === "stale") {
-      const response = await fetch("../shared/fixtures/nodary-eth-usd.json", { cache: "no-store" });
-      if (!response.ok) throw new Error("the old signed response is missing");
-      return response.json();
+  // ---------- The agent's HTTP API (agent/src/console/server.ts) ----------
+  agentUrl(path) {
+    const base = this.network?.agentApi;
+    if (!base) throw new AgentError("this network has no agent API configured");
+    return `${base}${path}`;
+  },
+  // JSON from the agent, with a time limit; a missing agent or a refusal throws an AgentError with its message
+  async agentJson(path, init = {}, timeoutMs = 10000) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    let response;
+    try {
+      response = await fetch(this.agentUrl(path), { ...init, signal: controller.signal, cache: "no-store" });
+    } catch (error) {
+      throw new AgentError(error.name === "AbortError" ? "the agent didn't answer in time" : "the agent can't be reached", { cause: error });
+    } finally {
+      clearTimeout(timer);
     }
-    if (kind === "wrongRequest") return this.fetchSignedPrice("BTC");
-    const real = await this.fetchSignedPrice("ETH");
-    if (kind === "edited") return { ...real, data: real.data.replace(/"price":([\d.]+)/, (_, price) => `"price":${Number(price) * 2}`) };
-    if (kind === "wrongSigner") {
-      // The real data, signed the way an Airnode signs, by a key made just now
-      const digest = ethers.solidityPackedKeccak256(["bytes32", "uint256", "bytes"], [real.requestHash, real.timestamp, ethers.toUtf8Bytes(real.data)]);
-      return { ...real, signature: await ethers.Wallet.createRandom().signMessage(ethers.getBytes(digest)) };
-    }
-    return real;
+    const body = await response.json().catch(() => ({}));
+    if (!response.ok) throw new AgentError(body.error || `the agent answered ${response.status}`, { status: response.status });
+    return body;
+  },
+
+  // A fresh Pyth update for `asset`, fetched by the agent (Hermes needs an API key, which must not reach a browser)
+  async fetchPriceUpdate(asset) {
+    const body = await this.agentJson(`/api/price-update?asset=${encodeURIComponent(asset)}`);
+    if (!Units.isPriceUpdate(body.updates)) throw new AgentError("the agent's price update isn't a list of hex bytes");
+    return { updates: body.updates, prices: body.prices || [] };
+  },
+  // The tamper test's cases for `asset`: a real fresh update, then forgeries of it, each with the vault's expected answer
+  async tamperSet(asset) {
+    const body = await this.agentJson(`/api/tamper-set?asset=${encodeURIComponent(asset)}`, {}, 20000);
+    if (!Array.isArray(body.cases)) throw new AgentError("the agent's tamper set has no cases");
+    return body.cases.filter(c => Units.isPriceUpdate(c.update));
+  },
+  health() { return this.agentJson("/api/health", {}, 5000); },
+  costs(user, days = 7) { return this.agentJson(`/api/costs?user=${encodeURIComponent(user)}&days=${days}`); },
+  decisions(user, limit = 50) { return this.agentJson(`/api/decisions?user=${encodeURIComponent(user)}&limit=${limit}`); },
+  faucet(address) {
+    return this.agentJson("/api/demo/faucet", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ address }),
+    }, 60000);
   },
 
   // Two readers can poll at once, so they share one scan: the same log must not be stored twice
@@ -389,6 +459,15 @@ const Chain = {
     }
 
     const triggerOfPosition = new Map(triggers.filter(t => t.positionId).map(t => [t.positionId, t]));
+    // The exits each position was bought with: fixed at the buy, so read once per position
+    const myIds = positionRaws.map((raw, i) => [plain(raw), String(i + 1)]).filter(([p]) => mine(p.user)).map(([, id]) => id);
+    await Promise.all(myIds.filter(id => !this.exitsCache.has(id)).map(async id => {
+      const e = plain(await v.getPositionExits(BigInt(id)));
+      this.exitsCache.set(id, {
+        takeProfitBps: Number(e.takeProfitBps), stopLossBps: Number(e.stopLossBps),
+        stagnationBandBps: Number(e.stagnationBandBps), stagnationDelay: Number(e.stagnationDelay),
+      });
+    }));
     const positions = [];
     for (const [i, raw] of positionRaws.entries()) {
       const p = plain(raw), id = String(i + 1);
@@ -396,8 +475,9 @@ const Chain = {
       const key = keyOf(p.assetId), s = sold.get(id), decimals = this.tokenDecimals[key] ?? 18;
       positions.push({
         id, asset: key, amount: Units.tokenFromUnits(p.amount, decimals), amountUnits: BigInt(p.amount),
-        cost: Units.unitsToUsdc(p.cost), entryPrice: Units.priceFromWei(p.entryPrice), openedAt: Number(p.openedAt),
-        isOpen: Boolean(p.isOpen), trigger: triggerOfPosition.get(id) || null,
+        cost: Units.unitsToUsdc(p.cost), entryPrice: Units.priceFromWei(p.entryPrice), entryPriceWei: BigInt(p.entryPrice),
+        openedAt: Number(p.openedAt), isOpen: Boolean(p.isOpen), trigger: triggerOfPosition.get(id) || null,
+        exits: this.exitsCache.get(id) || null,
         exit: s ? Units.priceFromWei(s.price) : null, proceeds: s ? Units.unitsToUsdc(s.quoteOut) : null,
         sellReason: s ? SELL_REASON[Number(s.reason)] : null, soldAt: s ? await this.blockTime(s.blockNumber) : null,
         sellTx: s?.txHash,
