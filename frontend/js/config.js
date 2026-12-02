@@ -45,14 +45,19 @@ const DEFAULT_MODE = "practice";
 // The network live mode reads before a wallet connects. ?chain=84532 overrides.
 const DEFAULT_CHAIN_ID = 31337;
 
+// The name the Smart Wallet's popup shows when it asks the user to log in or approve a transaction
+const APP_NAME = "Signal Vault";
+
 // Contract addresses come from shared/deployments/<chain id>.json. Only public addresses here, never keys.
 // agent: the agent's wallet, which a saved rule names as the only one that may open triggers.
+// smartWallet: offer login with a passkey (Coinbase Smart Wallet). It serves Base networks only, not anvil.
 const NETWORKS = {
   31337: { name: "Anvil (local)", rpc: "http://127.0.0.1:8545", agent: "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
            agentConsole: "http://127.0.0.1:4173", explorer: null, pollMs: 2000 },
   // publicnode, because sepolia.base.org answers getLogs for only 200 blocks, which keeps a judge waiting
   84532: { name: "Base Sepolia", rpc: "https://base-sepolia-rpc.publicnode.com", agent: "0x6fDA8cFC033C531f1D682655Ba4eF9038b7C80f8" /* set at go-live */,
-           agentConsole: "http://127.0.0.1:4173", explorer: "https://sepolia.basescan.org", pollMs: 5000, logChunk: 10000 },
+           agentConsole: "http://127.0.0.1:4173", explorer: "https://sepolia.basescan.org", pollMs: 5000, logChunk: 10000,
+           smartWallet: true },
 };
 // The agent's console listens on the machine that runs the agent, so a page on a public host has none
 if (!["localhost", "127.0.0.1"].includes(location.hostname)) for (const network of Object.values(NETWORKS)) network.agentConsole = null;
