@@ -166,7 +166,7 @@ $("connectBtn").onclick = async () => {
   $("connectError").textContent = "";
   await live.loading; // a click before the vault finished loading waits for it
   if (!live.ready) { $("connectError").textContent = "The vault isn't loaded, so there's nothing to connect to."; return; }
-  if (!window.ethereum) {
+  if (!Chain.injectedWallet()) {
     $("connectError").innerHTML = `No wallet found. Install <a href="https://metamask.io" target="_blank" rel="noopener">MetaMask</a>, or ${practiceLink()}`;
     return;
   }

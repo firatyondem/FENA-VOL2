@@ -38,6 +38,7 @@ const Chain = {
   read: {},            // { provider, vault, usdc } over the network's RPC
   account: null,       // the connected wallet address
   signer: null,
+  wallet: null,        // the connected wallet's EIP-1193 provider (an injected wallet such as MetaMask, or a Smart Wallet)
   tokenDecimals: {},   // asset key -> decimals of its mock token
   profiles: {},        // asset key -> on-chain AssetProfile (limits for the rule editor)
   assetOfId: {},       // asset id (lowercase) -> key
@@ -96,13 +97,13 @@ const Chain = {
     }));
   },
 
-  async switchNetwork() {
+  async switchNetwork(wallet) {
     const chainId = "0x" + this.chainId.toString(16);
     try {
-      await window.ethereum.request({ method: "wallet_switchEthereumChain", params: [{ chainId }] });
+      await wallet.request({ method: "wallet_switchEthereumChain", params: [{ chainId }] });
     } catch (error) {
       if (error.code !== 4902) throw this.decodeError(error);
-      await window.ethereum.request({
+      await wallet.request({
         method: "wallet_addEthereumChain",
         params: [{
           chainId, chainName: this.network.name, rpcUrls: [this.network.rpc],
@@ -115,31 +116,37 @@ const Chain = {
 
   // The wallet as an ethers provider, checking for receipts as often as the page polls (ethers' default is 4 s)
   walletProvider() {
-    const provider = new ethers.BrowserProvider(window.ethereum);
+    const provider = new ethers.BrowserProvider(this.wallet);
     provider.pollingInterval = this.network.pollMs;
     return provider;
   },
 
-  // Asks the wallet for an account on this network. onAccount runs again whenever the user switches accounts.
-  async connect(onAccount) {
-    if (!window.ethereum) throw new Revert("NoWallet");
+  // The browser's own wallet (MetaMask or another extension), or null
+  injectedWallet() { return window.ethereum || null; },
+
+  // Asks `wallet` (an EIP-1193 provider) for an account on this network. onAccount runs again whenever the user
+  // switches accounts.
+  async connect(onAccount, wallet = this.injectedWallet()) {
+    if (!wallet) throw new Revert("NoWallet");
     try {
-      await window.ethereum.request({ method: "eth_requestAccounts" });
-      if (Number(await window.ethereum.request({ method: "eth_chainId" })) !== this.chainId) await this.switchNetwork();
+      await wallet.request({ method: "eth_requestAccounts" });
+      if (Number(await wallet.request({ method: "eth_chainId" })) !== this.chainId) await this.switchNetwork(wallet);
     } catch (error) {
       throw this.decodeError(error);
     }
+    this.wallet = wallet;
     this.signer = await this.walletProvider().getSigner();
     this.account = ethers.getAddress(await this.signer.getAddress());
-    if (!this.listening && window.ethereum.on) {
-      this.listening = true;
-      window.ethereum.on("accountsChanged", async accounts => {
+    if (!wallet.fenaListening && wallet.on) {
+      wallet.fenaListening = true;
+      wallet.on("accountsChanged", async accounts => {
+        if (this.wallet !== wallet) return; // the user has since connected another wallet
         if (!accounts.length) { this.account = this.signer = null; onAccount(null); return; }
         this.signer = await this.walletProvider().getSigner();
         this.account = ethers.getAddress(accounts[0]);
         onAccount(this.account);
       });
-      window.ethereum.on("chainChanged", () => location.reload());
+      wallet.on("chainChanged", () => { if (this.wallet === wallet) location.reload(); });
     }
     onAccount(this.account);
     return this.account;
