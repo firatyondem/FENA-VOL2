@@ -72,6 +72,9 @@
     <button class="tab" data-tab="money">Money</button>
     <button class="tab" data-tab="activity">Activity</button>
     <button class="tab" data-tab="history">History</button>
+    <button class="tab" data-tab="decisions">Decisions</button>
+    <button class="tab" data-tab="costs">Costs</button>
+    <button class="tab" data-tab="backtest">Backtest</button>
     <button class="tab" data-tab="profile">Profile</button>
   </nav>
 
@@ -207,6 +210,62 @@
         <h2><span class="practice-only">Blocked by the contract</span><span class="live-only hidden">Expired price checks</span></h2>
         <p class="muted small" style="margin-top:-8px"><span class="practice-only">Every attempt the safety checks stopped. No money moved.</span><span class="live-only hidden">Posts whose price never confirmed in time. No money moved.</span></p>
         <div class="feed" id="blockedList"><p class="muted small">Nothing blocked yet.</p></div>
+      </div>
+    </section>
+
+    <!-- ===== DECISIONS (B6): every post the agent saw, what the AI said, what the vault did ===== -->
+    <section class="panel hidden" id="tab-decisions">
+      <div class="explain">For <b>every post</b> from the accounts your rule watches: what the AI said and why, and for each asset what the vault did, with the transaction as proof. Most posts are skipped by a cheap keyword filter before any AI sees them.</div>
+      <div class="card">
+        <div class="cond-head">
+          <h2>Decision log</h2>
+          <div class="filters" style="margin:0">
+            <label class="toggle small" style="margin:0"><input type="checkbox" id="decRelevant"> only relevant posts</label>
+            <label class="toggle small" style="margin:0"><input type="checkbox" id="decTrades"> only trades</label>
+          </div>
+        </div>
+        <p class="source-note" id="decSource"></p>
+        <div class="feed" id="decisionList"><p class="muted small">Loading…</p></div>
+      </div>
+    </section>
+
+    <!-- ===== COSTS (B5): what running the rule costs ===== -->
+    <section class="panel hidden" id="tab-costs">
+      <div class="explain">What it costs to run <b>your rule</b>: reading posts, asking the AI, Pyth's price fees and gas. Polling an account is shared by every rule that watches it, so each user pays only their part.</div>
+      <div class="cost-grid" id="costKpis"></div>
+      <div class="card" style="margin-top:16px">
+        <h2>The last 7 days</h2>
+        <p class="source-note" id="costSource"></p>
+        <div id="costChart"></div>
+        <div class="table-wrap" id="costTable"></div>
+      </div>
+      <div class="card" style="margin-top:16px">
+        <h2>Why it's cheap</h2>
+        <ul class="muted">
+          <li><b style="color:var(--text)">Shared polling.</b> Each watched account is read once per round, however many rules watch it, and the cost is split between them.</li>
+          <li><b style="color:var(--text)">Smart polling.</b> Often during market hours and right after an account posted; rarely at night and after long quiet spells.</li>
+          <li><b style="color:var(--text)">Filter first.</b> A post that mentions none of your topics never reaches an AI. The rest go to a small, cheap model, and only an unsure answer goes to a bigger one. Every answer is kept, so no post is judged twice.</li>
+          <li><b style="color:var(--text)">Prices only when needed.</b> A Pyth price is bought only for a post that passed, and when a sale is due.</li>
+        </ul>
+      </div>
+    </section>
+
+    <!-- ===== BACKTEST (B7): would this rule have made money? ===== -->
+    <section class="panel hidden" id="tab-backtest">
+      <div class="explain">The honest question: <b>would this rule have made money?</b> A backtest replays saved posts and prices through the agent's own checks and keeper, the same code that trades live, and compares the result with simply holding the asset.</div>
+      <div class="card">
+        <div class="cond-head"><h2>Result</h2><select id="btRun" aria-label="pick a backtest run"></select></div>
+        <p class="source-note" id="btSource"></p>
+        <div class="cost-grid" id="btKpis"></div>
+        <div id="btChart" style="margin-top:16px"></div>
+      </div>
+      <div class="card" style="margin-top:16px">
+        <h2>Every simulated trade</h2>
+        <div class="table-wrap" id="btTrades"></div>
+      </div>
+      <div class="card" style="margin-top:16px">
+        <h2>Run your own</h2>
+        <p class="muted small">The runs above are made on the command line, from data saved once: <code>node backtest/run.ts --rule my-rule.json</code> in the repo. See <code>backtest/README.md</code>.</p>
       </div>
     </section>
 

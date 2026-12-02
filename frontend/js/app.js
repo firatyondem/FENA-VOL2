@@ -376,7 +376,7 @@ $("browseBtn").onclick = closeLogin;
 
 // Logged out: every click on a control opens the login instead, except the tamper test, which judges run without a wallet
 document.addEventListener("click", e => {
-  if (session || e.target.closest("#loginModal, #tab-tamper, [data-goto='tamper']") || !e.target.closest("button, a, input, select, label, textarea")) return;
+  if (session || e.target.closest("#loginModal, #tab-tamper, [data-goto='tamper'], #tab-backtest, [data-tab='backtest'], #demoBanner") || !e.target.closest("button, a, input, select, label, textarea")) return;
   e.preventDefault();
   e.stopPropagation();
   openLogin();
@@ -392,6 +392,9 @@ function showTab(name) {
   if (name === "profile") renderProfile();
   if (name === "money") renderMoney();
   if (name === "activity") renderNextStep();
+  if (name === "decisions") loadDecisions();
+  if (name === "costs") loadCosts();
+  if (name === "backtest") loadBacktest();
   if (name === "tamper") {
     closeLogin();
     window.scrollTo({ top: $("tab-tamper").offsetTop - 20, behavior: "smooth" });
@@ -1871,6 +1874,175 @@ async function startLive() {
   renderStats();
   followAgentConsole();
   setInterval(() => { if (!document.hidden) refreshVaultActivity(); }, NETWORKS[Chain.chainId].pollMs);
+}
+
+// =========================================================
+// The agent's records: decisions (B6) and costs (B5). Live mode reads the agent's API for the logged-in user; when it
+// can't be reached, and in practice mode, the page shows the fixture files with exactly the API's shapes, and says so.
+// =========================================================
+async function agentRecord(apiCall, fixture) {
+  if (isLive && Chain.account && NETWORKS[Chain.chainId]?.agentApi) {
+    try {
+      return { body: await apiCall(Chain.account), sample: false };
+    } catch (err) {
+      const body = await fetch(`fixtures/${fixture}`, { cache: "no-store" }).then(r => r.json());
+      return { body, sample: true, why: `the agent's API didn't answer (${err.message})` };
+    }
+  }
+  const body = await fetch(`fixtures/${fixture}`, { cache: "no-store" }).then(r => r.json());
+  return { body, sample: true, why: isLive ? "log in to see your own" : "practice mode" };
+}
+const sampleNote = r => r.sample
+  ? `<span class="badge warn">sample data</span> These are example records with the agent's real format, shown because ${esc(r.why)}.`
+  : `Live from the agent's API, ${clock(Date.now())}.`;
+
+// ---------- Decisions (B6) ----------
+let decisionData = null;
+async function loadDecisions() {
+  try {
+    decisionData = await agentRecord(user => Chain.decisions(user, 100), "decisions.json");
+  } catch (err) {
+    $("decisionList").innerHTML = `<p class="error">Couldn't load the decision log: ${esc(err.message)}</p>`;
+    return;
+  }
+  renderDecisions();
+}
+const VERDICT = {
+  relevant: ["ok", "relevant"], "not-relevant": ["info", "not relevant"], "skipped-by-filter": ["info", "skipped by the filter"],
+  pending: ["warn", "still being judged"],
+};
+const outcomeBadge = o => o === "bought" ? "ok" : o === "opened" ? "info" : o === "expired" ? "warn" : "bad";
+function decisionHtml(d) {
+  const [cls, word] = VERDICT[d.verdict] || ["info", d.verdict];
+  const assets = (d.assets || []).map(a => {
+    const url = a.txHash && Chain.explorerTx ? Chain.explorerTx(a.txHash) : null;
+    const gate = a.gate === 2 ? "check 2 (buy)" : "check 1 (price check)";
+    return `<div><span class="badge ${outcomeBadge(a.outcome)}">${esc(token(a.assetId))} · ${esc(gate)}</span> ${esc(outcomeText(a.outcome))}${url ? ` · <a href="${esc(url)}" target="_blank" rel="noopener">transaction</a>` : a.txHash ? ` · <span class="mono small">${esc(a.txHash.slice(0, 12))}…</span>` : ""}</div>`;
+  }).join("");
+  return `<div class="item decision"><div class="meta">${dateTime(d.createdAt * 1000)} · @${esc(d.account)} · <a href="${postUrl(d.tweetId)}" target="_blank" rel="noopener">view post ↗</a></div>
+    <div>“${esc(d.text)}”</div>
+    <div class="row"><span class="badge ${cls}">${esc(word)}</span> <span class="muted small">${esc(d.classifier || "")}</span></div>
+    ${d.reason ? `<div class="reason">${d.verdict === "skipped-by-filter" ? "Filter" : "AI"}: ${esc(d.reason)}</div>` : ""}
+    ${assets ? `<div class="assets">${assets}</div>` : ""}</div>`;
+}
+function renderDecisions() {
+  if (!decisionData) return;
+  const all = decisionData.body.decisions || [];
+  const shown = all.filter(d => (!$("decRelevant").checked || d.verdict === "relevant")
+    && (!$("decTrades").checked || (d.assets || []).some(a => a.outcome === "bought")));
+  $("decSource").innerHTML = sampleNote(decisionData);
+  $("decisionList").innerHTML = shown.length ? shown.map(decisionHtml).join("")
+    : `<p class="muted small">${all.length ? "No post matches these filters." : "The agent hasn't seen a post from the accounts you watch yet."}</p>`;
+}
+for (const id of ["decRelevant", "decTrades"]) $(id).onchange = renderDecisions;
+
+// ---------- Costs (B5) ----------
+const COST_KINDS = [["post-fetch", "posts"], ["ai-call", "AI"], ["price-update-fee", "price updates"], ["gas", "gas"]];
+const usd = n => n < 0.01 && n > 0 ? `$${n.toFixed(4)}` : `$${fmt(n)}`;
+// One day's cost per kind, summed over its sources
+const kindTotals = day => Object.fromEntries(COST_KINDS.map(([kind]) =>
+  [kind, Object.values(day.bySource || {}).filter(s => s.kind === kind).reduce((t, s) => t + Number(s.usd), 0)]));
+async function loadCosts() {
+  let r;
+  try {
+    r = await agentRecord(user => Chain.costs(user, 7), "costs.json");
+  } catch (err) {
+    $("costTable").innerHTML = `<p class="error">Couldn't load the costs: ${esc(err.message)}</p>`;
+    return;
+  }
+  const days = (r.body.days || []).slice().sort((a, b) => a.date.localeCompare(b.date));
+  const today = new Date().toISOString().slice(0, 10);
+  const todayRow = days.find(d => d.date === today) ?? days.at(-1);
+  const week = days.reduce((t, d) => t + Number(d.totalUsd), 0);
+  // The month at the average of the days on record, not today's alone: one busy day shouldn't set the forecast
+  const perDay = days.length ? week / days.length : 0;
+  $("costSource").innerHTML = sampleNote(r);
+  $("costKpis").innerHTML = [
+    [todayRow?.date === today ? "today" : `latest day (${todayRow?.date ?? "–"})`, usd(Number(todayRow?.totalUsd ?? 0))],
+    [`last ${days.length} days`, usd(week)],
+    ["projected per month", usd(perDay * 30)],
+    ["posts read, last 7 days", fmt(days.reduce((t, d) => t + Number(d.posts), 0), 0)],
+  ].map(([k, v]) => `<div class="card"><div class="eyebrow">${esc(k)}</div><div class="kpi" style="margin-top:8px">${v}</div></div>`).join("");
+  $("costChart").innerHTML = costChartSvg(days);
+  $("costTable").innerHTML = days.length ? `<table><tr><th>day</th>${COST_KINDS.map(([, w]) => `<th class="num">${w}</th>`).join("")}<th class="num">total</th><th class="num">posts</th><th class="num">AI calls</th></tr>
+    ${days.slice().reverse().map(d => { const k = kindTotals(d); return `<tr><td>${esc(d.date)}</td>${COST_KINDS.map(([kind]) => `<td class="num mono">${usd(k[kind])}</td>`).join("")}
+      <td class="num mono"><b>${usd(Number(d.totalUsd))}</b></td><td class="num mono">${fmt(d.posts, 0)}</td><td class="num mono">${fmt(d.aiCalls, 0)}</td></tr>`; }).join("")}</table>`
+    : '<p class="muted small">No costs recorded yet.</p>';
+}
+// Stacked bars, one per day, one colour per kind of cost
+function costChartSvg(days) {
+  if (!days.length) return "";
+  const W = 640, H = 180, pad = 28, colors = ["var(--accent, #4c8dff)", "var(--ok)", "var(--warn)", "var(--bad)"];
+  const max = Math.max(...days.map(d => Number(d.totalUsd)), 1e-9);
+  const bw = (W - pad * 2) / days.length;
+  const bars = days.map((d, i) => {
+    const k = kindTotals(d);
+    let y = H - pad;
+    const parts = COST_KINDS.map(([kind], j) => {
+      const h = k[kind] / max * (H - pad * 2);
+      y -= h;
+      return h > 0 ? `<rect x="${pad + i * bw + 4}" y="${y}" width="${bw - 8}" height="${h}" fill="${colors[j]}"><title>${esc(d.date)} · ${COST_KINDS[j][1]}: ${usd(k[kind])}</title></rect>` : "";
+    }).join("");
+    return parts + `<text x="${pad + i * bw + bw / 2}" y="${H - 8}" text-anchor="middle">${esc(d.date.slice(5))}</text>`;
+  }).join("");
+  const legend = COST_KINDS.map(([, w], j) => `<span style="color:${colors[j]}">■</span> ${w}`).join(" &nbsp; ");
+  return `<svg class="chart" viewBox="0 0 ${W} ${H}" role="img" aria-label="cost per day">${bars}<text x="${pad}" y="14">${usd(max)}</text></svg><p class="small muted">${legend}</p>`;
+}
+
+// ---------- Backtest (B7) ----------
+// Runs come from the command line (backtest/run.ts) as JSON in backtest/results/, listed in index.json
+let backtestIndex = null;
+async function loadBacktest() {
+  try {
+    backtestIndex ??= await fetch("../backtest/results/index.json", { cache: "no-store" }).then(r => { if (!r.ok) throw new Error(`HTTP ${r.status}`); return r.json(); });
+  } catch {
+    $("btSource").innerHTML = "No backtest results are published yet. Run <code>node backtest/run.ts</code> (see backtest/README.md).";
+    return;
+  }
+  const runs = backtestIndex.runs || [];
+  if ($("btRun").options.length !== runs.length) $("btRun").innerHTML = runs.map((r, i) => `<option value="${i}">${esc(r.title)}</option>`).join("");
+  if (runs.length) showBacktest(runs[+$("btRun").value || 0]);
+}
+$("btRun").onchange = () => loadBacktest();
+async function showBacktest(entry) {
+  let run;
+  try {
+    run = await fetch(`../backtest/results/${encodeURIComponent(entry.file)}`, { cache: "no-store" }).then(r => r.json());
+  } catch (err) {
+    $("btSource").textContent = `Couldn't load ${entry.file}: ${err.message}`;
+    return;
+  }
+  const s = run.summary;
+  $("btSource").innerHTML = `${run.data?.synthetic ? '<span class="badge warn">synthetic data</span> This run uses made-up posts and prices to test the engine, not real history. ' : ""}` +
+    `${esc(run.period.from)} to ${esc(run.period.to)} · ${run.posts} posts from ${run.accounts.map(a => "@" + esc(a)).join(", ")} · assets ${run.assets.map(esc).join(", ")}. Made ${esc(run.generatedAt)}.`;
+  const pct = x => `${x >= 0 ? "+" : "−"}${fmt(Math.abs(x))}%`;
+  $("btKpis").innerHTML = [
+    ["total return", pct(s.totalReturnPct), s.totalReturnPct >= 0],
+    ["holding instead", pct(s.holdReturnPct), s.holdReturnPct >= 0],
+    ["trades", fmt(s.trades, 0)],
+    ["win rate", s.trades ? `${fmt(s.winRatePct, 0)}%` : "–"],
+    ["largest loss", s.largestLossUsdc ? `${fmt(s.largestLossUsdc)} mUSDC` : "–"],
+  ].map(([k, v, good]) => `<div class="card"><div class="eyebrow">${k}</div><div class="kpi ${good === undefined ? "" : good ? "gain" : "loss"}" style="margin-top:8px">${v}</div></div>`).join("");
+  $("btChart").innerHTML = equitySvg(run.equity || [], run.holdEquity || []);
+  $("btTrades").innerHTML = run.trades.length ? `<table><tr><th>post</th><th>asset</th><th>bought</th><th class="num">entry</th><th>sold</th><th class="num">exit</th><th>why</th><th class="num">result</th></tr>
+    ${run.trades.map(t => `<tr><td>@${esc(t.account)} · ${dateTime(t.postAt * 1000)}</td><td class="mono">${esc(token(t.asset))}</td><td>${dateTime(t.entryAt * 1000)}</td>
+      <td class="num mono">${fmtPrice(t.entryPrice)}</td><td>${t.exitAt ? dateTime(t.exitAt * 1000) : "still open"}</td><td class="num mono">${t.exitPrice ? fmtPrice(t.exitPrice) : "–"}</td>
+      <td>${esc(t.exitReason ? SELL_WORDS[t.exitReason] || t.exitReason : "open at the end")}</td><td class="num mono ${t.pnlUsdc >= 0 ? "gain" : "loss"}">${fmtSigned(t.pnlUsdc)}</td></tr>`).join("")}</table>`
+    : '<p class="muted small">The rule never bought in this period.</p>';
+}
+// The strategy's value over time against holding the same money in the asset
+function equitySvg(equity, hold) {
+  if (equity.length < 2) return "";
+  const W = 640, H = 200, pad = 30, all = [...equity, ...hold];
+  const t0 = Math.min(...all.map(p => p[0])), t1 = Math.max(...all.map(p => p[0]));
+  const lo = Math.min(...all.map(p => p[1])), hi = Math.max(...all.map(p => p[1]));
+  const x = t => pad + (t - t0) / Math.max(1, t1 - t0) * (W - pad * 2);
+  const y = v => H - pad - (v - lo) / Math.max(1e-9, hi - lo) * (H - pad * 2);
+  const path = pts => pts.map((p, i) => `${i ? "L" : "M"}${x(p[0]).toFixed(1)},${y(p[1]).toFixed(1)}`).join("");
+  return `<svg class="chart" viewBox="0 0 ${W} ${H}" role="img" aria-label="value of the rule over time against holding">
+    <path d="${path(hold)}" fill="none" stroke="var(--muted)" stroke-dasharray="4 4"/><path d="${path(equity)}" fill="none" stroke="var(--ok)" stroke-width="2"/>
+    <text x="${pad}" y="14">${fmt(hi, 0)} mUSDC</text><text x="${pad}" y="${H - 8}">${fmt(lo, 0)}</text></svg>
+    <p class="small muted"><span style="color:var(--ok)">—</span> the rule &nbsp; <span>- -</span> holding the asset</p>`;
 }
 
 // =========================================================
