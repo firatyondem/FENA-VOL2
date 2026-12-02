@@ -253,7 +253,12 @@ async function fundDemo() {
   try {
     const drip = await Chain.faucet(address);
     demoNote(`The faucet sent ${fmt(Number(drip.usdc) / 10 ** Units.usdcDecimals, 0)} test mUSDC and a little test ETH for gas. Waiting for the transactions…`);
-    await Chain.read.provider.waitForTransaction(drip.usdcTx, 1, 90_000);
+    // Wait for the money itself, not for a block event: a chain that mines only on demand (anvil) sends no new block
+    const deadline = Date.now() + 90_000;
+    while ((await Chain.read.usdc.balanceOf(address).catch(() => 0n)) === 0n) {
+      if (Date.now() > deadline) throw new Error("the faucet's transactions haven't arrived after 90 seconds");
+      await new Promise(r => setTimeout(r, 1500));
+    }
     demoNote("Funded. Next: \"Set up the demo for me\" deposits the test money and saves a ready-made rule, or do it yourself in Money and Your rule.");
   } catch (err) {
     const why = err instanceof AgentError && err.status === 429 ? "this address already got its test money today, or the faucet's daily total is used up"
@@ -812,11 +817,12 @@ function renderRuleImpact() {
   const dropped = openChecks.filter(t => !draft.assets.includes(t.asset)).map(t => token(t.asset));
   const lines = [];
   if (openChecks.length) {
-    lines.push(`<b>${openChecks.length} open price check${openChecks.length > 1 ? "s" : ""}</b> keep their first price and are judged under the new rule from the next check on: the new minimum and maximum rise, wait and window apply.` +
+    const many = openChecks.length > 1;
+    lines.push(`<b>${openChecks.length} open price check${many ? "s" : ""}</b> ${many ? "keep their" : "keeps its"} first price and ${many ? "are" : "is"} judged under the new rule from the next check on: the new minimum and maximum rise, wait and window apply.` +
       (dropped.length ? ` ${[...new Set(dropped)].join(", ")} ${dropped.length > 1 ? "are" : "is"} no longer in your rule, so ${dropped.length > 1 ? "those checks" : "that check"} can't buy and will expire.` : ""));
   }
   if (openPositions.length) {
-    lines.push(`<b>${openPositions.length} open position${openPositions.length > 1 ? "s" : ""}</b> keep the take-profit, stop-loss and stagnation exit they were bought with. The new values apply to future buys only.`);
+    lines.push(`<b>${openPositions.length} open position${openPositions.length > 1 ? "s keep" : " keeps"}</b> the take-profit, stop-loss and stagnation exit ${openPositions.length > 1 ? "they were" : "it was"} bought with. The new values apply to future buys only.`);
   }
   $("ruleImpact").innerHTML = `<b>If you save this change:</b><ul>${lines.map(l => `<li>${l}</li>`).join("")}</ul>`;
 }
@@ -1752,20 +1758,30 @@ function loadRuleIntoDraft(state) {
   validateRule();
 }
 
-let refreshing = false;
-async function refreshLive() {
-  if (!live.ready || !Chain.account || refreshing) return;
-  refreshing = true;
+// One read at a time. A caller that asks while one runs (say, right after its own transaction) gets one more read after
+// it, so `await refreshLive()` always reflects what happened before the call.
+let refreshing = null, refreshQueued = null;
+function refreshLive() {
+  if (!live.ready || !Chain.account) return Promise.resolve();
+  if (!refreshing) {
+    refreshing = readLiveState().finally(() => { refreshing = null; });
+    return refreshing;
+  }
+  refreshQueued ??= refreshing.then(() => { refreshQueued = null; return refreshLive(); });
+  return refreshQueued;
+}
+async function readLiveState() {
+  const account = Chain.account;
   try {
     const previous = live.state?.blockNumber;
-    live.state = await Chain.readState(Chain.account);
+    const state = await Chain.readState(account);
+    if (Chain.account !== account) return; // the user switched accounts meanwhile: this read is someone else's
+    live.state = state;
     if (live.state.blockNumber !== previous) live.blockSeenAt = Date.now();
     showBanner("");
   } catch (err) {
     showBanner(`<b>Can't read the vault right now.</b> ${esc(err.shortMessage || err.message)} The page tries again on its own.`);
     return;
-  } finally {
-    refreshing = false;
   }
   if (live.loadedRuleFor !== Chain.account) {
     live.loadedRuleFor = Chain.account;

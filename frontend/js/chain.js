@@ -376,9 +376,12 @@ const Chain = {
   async readState(user) {
     const v = this.read.vault, u = this.read.usdc;
     const latestBlock = await this.scanLogs();
+    // Every read at the block the event scan reached, so a position never shows as sold before its sale's event does
+    const at = { blockTag: latestBlock };
+    const logs = this.logs.filter(l => l.blockNumber <= latestBlock); // a concurrent scan may have gone further
     const [walletUsdc, allowance, vaultBalance, paused, ruleTuple, triggerCount, positionCount, block, walletEth] = await Promise.all([
-      u.balanceOf(user), u.allowance(user, this.deployment.vault), v.balanceOf(user), v.isPaused(user), v.getRule(user),
-      v.triggerCount(), v.positionCount(), this.read.provider.getBlock(latestBlock), this.read.provider.getBalance(user),
+      u.balanceOf(user, at), u.allowance(user, this.deployment.vault, at), v.balanceOf(user, at), v.isPaused(user, at), v.getRule(user, at),
+      v.triggerCount(at), v.positionCount(at), this.read.provider.getBlock(latestBlock), this.read.provider.getBalance(user, latestBlock),
     ]);
     const [ruleRaw, assetIds, watchedAccounts] = [plain(ruleTuple[0]), [...ruleTuple[1]], [...ruleTuple[2]]];
     const hasRule = ruleRaw.agent && ruleRaw.agent !== ZERO_ADDRESS;
@@ -386,14 +389,14 @@ const Chain = {
     const mine = (address) => String(address).toLowerCase() === user.toLowerCase();
 
     const [assetRuleTuples, spent, triggerRaws, positionRaws] = await Promise.all([
-      Promise.all(assetIds.map(id => v.getAssetRule(user, id))),
-      Promise.all(assetIds.map(id => v.spentToday(user, id))),
-      Promise.all(Array.from({ length: Number(triggerCount) }, (_, i) => v.getTrigger(i + 1))),
-      Promise.all(Array.from({ length: Number(positionCount) }, (_, i) => v.getPosition(i + 1))),
+      Promise.all(assetIds.map(id => v.getAssetRule(user, id, at))),
+      Promise.all(assetIds.map(id => v.spentToday(user, id, at))),
+      Promise.all(Array.from({ length: Number(triggerCount) }, (_, i) => v.getTrigger(i + 1, at))),
+      Promise.all(Array.from({ length: Number(positionCount) }, (_, i) => v.getPosition(i + 1, at))),
     ]);
 
     // Topics live only in the user's latest RuleSet event
-    const ruleSet = this.logs.filter(l => l.name === "RuleSet" && mine(l.args.user)).at(-1);
+    const ruleSet = logs.filter(l => l.name === "RuleSet" && mine(l.args.user)).at(-1);
     const topicsByAsset = {};
     if (ruleSet) {
       ruleSet.args.assetIds.forEach((id, i) => {
@@ -407,7 +410,7 @@ const Chain = {
       if (!key) return;
       if (!lastPrices[key] || time >= lastPrices[key].time) lastPrices[key] = { price: Units.priceFromWei(price), time };
     };
-    for (const log of this.logs) {
+    for (const log of logs) {
       const a = log.args;
       if (log.name === "TriggerOpened") {
         opened.set(String(a.triggerId), { ...a, txHash: log.txHash });
