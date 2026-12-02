@@ -335,7 +335,11 @@
       <p class="muted small" style="margin-bottom:0">You must be 18 or older.</p>
     </form>
     <div id="walletLogin" class="hidden">
-      <p class="muted" style="margin-top:0">Live mode: your wallet is your account. Connect it to deposit, save your rule and follow your investments on-chain.</p>
+      <p class="muted" style="margin-top:0">Live mode: your wallet is your account. Log in to deposit, save your rule and follow your investments on-chain.</p>
+      <div id="passkeyLogin" class="hidden">
+        <button class="btn primary" id="passkeyBtn" type="button" style="width:100%">Log in with a passkey</button>
+        <p class="muted small">Face ID, fingerprint or your device's PIN, through Coinbase Smart Wallet. Nothing to install and no seed phrase.</p>
+      </div>
       <button class="btn primary" id="connectBtn" type="button" style="width:100%">Connect wallet</button>
       <div class="error" id="connectError"></div>
       <p class="muted small" style="margin-bottom:0"><button class="link small" data-goto="tamper" type="button">For judges: test the vault without a wallet →</button></p>

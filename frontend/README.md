@@ -13,8 +13,9 @@ python -m http.server 8000
 Then open http://localhost:8000/frontend/. (`npx --yes serve -l 8000 .` works too, but needs a download; Python's
 server needs nothing.)
 
-The only library is ethers v6, vendored in `vendor/ethers.umd.min.js` (version and source in its first line), so the
-page needs no CDN.
+The libraries are vendored, with version and source in each file's first line, so the page needs no CDN: ethers v6
+(`vendor/ethers.umd.min.js`), and Coinbase's wallet SDK (`vendor/coinbase-wallet-sdk.mjs` with its Buffer polyfill
+`vendor/node-buffer.mjs`), which loads only in live mode on a network with `smartWallet: true` in `js/config.js`.
 
 ## Two modes
 
@@ -23,7 +24,7 @@ page needs no CDN.
 | Vault | `js/mock.js` in the browser, same checks | the deployed `Vault`, through your wallet |
 | Money | play mUSDC | mUSDC, a free test token (button "Get 10,000 test mUSDC") |
 | Posts and prices | example posts you play yourself | the agent's posts and signed prices, read from the vault's events |
-| Login | username and password, stored in the browser | your wallet address |
+| Login | username and password, stored in the browser | a passkey (Coinbase Smart Wallet, Base Sepolia only) or your own wallet |
 
 `?chain=84532` picks Base Sepolia instead of the local chain. Both defaults sit in the "Live mode" section of
 `js/config.js` (`DEFAULT_MODE`, `DEFAULT_CHAIN_ID`), with each network's RPC, agent wallet and agent console in
