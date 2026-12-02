@@ -141,7 +141,10 @@ function ageOf(dob) {
 function openLogin() {
   $("loginModal").classList.remove("hidden");
   document.body.classList.add("locked");
-  if (isLive) { setTimeout(() => $("connectBtn").focus(), 0); return; }
+  if (isLive) {
+    setTimeout(() => ($("passkeyLogin").classList.contains("hidden") ? $("connectBtn") : $("passkeyBtn")).focus(), 0);
+    return;
+  }
   setTimeout(() => (!$("loginForm").classList.contains("hidden") ? $("lUser") : $("rFirstName")).focus(), 0);
 }
 function startSession(username) {
@@ -164,23 +167,40 @@ if (isLive) {
   document.querySelector(".modal-tabs").classList.add("hidden");
   $("walletLogin").classList.remove("hidden");
 }
-$("connectBtn").onclick = async () => {
+// Where the network offers it, a passkey (Smart Wallet) is the main login and an existing wallet the second option
+function showWalletChoices() {
+  const passkey = Chain.smartWalletAvailable();
+  $("passkeyLogin").classList.toggle("hidden", !passkey);
+  $("connectBtn").textContent = passkey ? "Connect an existing wallet" : "Connect wallet";
+  $("connectBtn").classList.toggle("primary", !passkey);
+  if (passkey) Chain.preloadSmartWallet().catch(() => {}); // a failure shows on the click, which retries
+}
+
+// Both login buttons: wait for the vault, then let Chain.connect ask the wallet that `pick` returns
+async function login(pick) {
   $("connectError").textContent = "";
   await live.loading; // a click before the vault finished loading waits for it
   if (!live.ready) { $("connectError").textContent = "The vault isn't loaded, so there's nothing to connect to."; return; }
-  if (!Chain.injectedWallet()) {
-    $("connectError").innerHTML = `No wallet found. Install <a href="https://metamask.io" target="_blank" rel="noopener">MetaMask</a>, or ${practiceLink()}`;
-    return;
-  }
-  $("connectBtn").disabled = true;
+  const buttons = [$("passkeyBtn"), $("connectBtn")];
+  buttons.forEach(b => b.disabled = true);
   try {
-    await Chain.connect(onWalletAccount);
+    const wallet = await pick();
+    if (wallet) await Chain.connect(onWalletAccount, wallet);
   } catch (err) {
     $("connectError").textContent = failText(err);
   } finally {
-    $("connectBtn").disabled = false;
+    buttons.forEach(b => b.disabled = false);
   }
-};
+}
+$("passkeyBtn").onclick = () => login(() => Chain.smartWallet());
+$("connectBtn").onclick = () => login(async () => {
+  const wallet = Chain.injectedWallet();
+  if (!wallet) {
+    const passkey = Chain.smartWalletAvailable() ? "log in with a passkey above, " : "";
+    $("connectError").innerHTML = `No wallet found. Install <a href="https://metamask.io" target="_blank" rel="noopener">MetaMask</a>, ${passkey}or ${practiceLink()}`;
+  }
+  return wallet;
+});
 
 document.querySelectorAll("[data-auth]").forEach(b => b.onclick = () => {
   document.querySelectorAll("[data-auth]").forEach(x => x.classList.toggle("active", x === b));
@@ -911,8 +931,8 @@ function renderNextStepLive() {
   const open = (s?.triggers ?? []).filter(t => t.status === "open").sort((a, b) => b.t0 - a.t0)[0];
   let text, buttons = wireDesk;
   if (!Chain.account) {
-    text = "<b>Connect your wallet</b> to see your vault, your rule and what the agent did for you.";
-    buttons = `<button class="btn primary" data-next="connect">Connect wallet</button>`;
+    text = "<b>Log in</b> to see your vault, your rule and what the agent did for you.";
+    buttons = `<button class="btn primary" data-next="connect">Log in</button>`;
   } else if (!s?.rule) {
     text = "<b>First, save your rule</b> in the Your rule tab. Without a rule the vault invests in nothing.";
     buttons = `<button class="btn primary" data-next="rule">Go to Your rule</button>`;
@@ -1553,6 +1573,7 @@ async function startLive() {
   }
   live.ready = true;
   renderModeChip();
+  showWalletChoices();
   // The sliders' limits and defaults now come from the vault's asset profiles
   for (const s of LIMIT_SLIDERS) if (!draft.limits[s.key].confirmed) draft.limits[s.key].value = limitDefault(s.key);
   renderRuleBuilder();
