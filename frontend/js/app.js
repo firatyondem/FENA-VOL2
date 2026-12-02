@@ -193,7 +193,124 @@ function showWalletChoices() {
   $("connectBtn").textContent = passkey ? "Connect an existing wallet" : "Connect wallet";
   $("connectBtn").classList.toggle("primary", !passkey);
   if (passkey) Chain.preloadSmartWallet().catch(() => {}); // a failure shows on the click, which retries
+  // The live demo needs the agent's faucet
+  $("demoLogin").classList.toggle("hidden", !demoAvailable());
+  if (demoKeySaved()) $("demoBtn").textContent = "Continue the live demo";
 }
+
+// =========================================================
+// Live demo (B2): a throwaway key in this browser, funded by the agent's faucet, using the real vault
+// =========================================================
+const DEMO_KEY = "signalVault.demoKey";
+const demoAvailable = () => isLive && Boolean(NETWORKS[Chain.chainId]?.agentApi);
+function demoKeySaved() {
+  try {
+    const key = localStorage.getItem(DEMO_KEY);
+    return Chain.isPrivateKey(key) ? key : null;
+  } catch { return null; }
+}
+const demo = { funding: false, settingUp: false, note: "" };
+function renderDemoBanner() {
+  const on = Chain.walletKind === "demo" && Boolean(Chain.account);
+  $("demoBanner").classList.toggle("hidden", !on);
+  if (!on) return;
+  const s = live.state;
+  // Offer the one-click setup until the account has a rule
+  $("demoSetupBtn").classList.toggle("hidden", !s || Boolean(s.rule) || demo.funding);
+  $("demoSetupBtn").disabled = demo.settingUp;
+  $("demoStatus").textContent = demo.note;
+}
+function demoNote(text) { demo.note = text; renderDemoBanner(); }
+
+$("demoBtn").onclick = async () => {
+  $("connectError").textContent = "";
+  await live.loading;
+  if (!live.ready) { $("connectError").textContent = "The vault isn't loaded, so there's nothing to try."; return; }
+  let key = demoKeySaved();
+  if (!key) {
+    key = Chain.newDemoKey();
+    try {
+      localStorage.setItem(DEMO_KEY, key);
+      if (localStorage.getItem(DEMO_KEY) !== key) throw new Error("not stored");
+    } catch {
+      // Without storage the key, and the test money on it, would vanish on the next reload
+      $("connectError").textContent = "This browser blocks site storage, so a demo account would be lost on reload. Allow storage for this site, or use practice mode.";
+      return;
+    }
+  }
+  Chain.connectDemoKey(key, onWalletAccount);
+  renderDemoBanner();
+  await fundDemo();
+};
+
+// The faucet: once per address per UTC day. Skipped when the account already holds ETH for gas.
+async function fundDemo() {
+  const address = Chain.account;
+  const eth = await Chain.read.provider.getBalance(address).catch(() => null);
+  if (eth !== null && eth > 0n) { demoNote(""); return; }
+  demo.funding = true;
+  demoNote("Getting free test money from the faucet (a few seconds)…");
+  try {
+    const drip = await Chain.faucet(address);
+    demoNote(`The faucet sent ${fmt(Number(drip.usdc) / 10 ** Units.usdcDecimals, 0)} test mUSDC and a little test ETH for gas. Waiting for the transactions…`);
+    await Chain.read.provider.waitForTransaction(drip.usdcTx, 1, 90_000);
+    demoNote("Funded. Next: \"Set up the demo for me\" deposits the test money and saves a ready-made rule, or do it yourself in Money and Your rule.");
+  } catch (err) {
+    const why = err instanceof AgentError && err.status === 429 ? "this address already got its test money today, or the faucet's daily total is used up"
+      : err.message;
+    demoNote(`The faucet didn't send anything: ${why}. You can still look around; "Reset demo" makes a fresh account.`);
+  } finally {
+    demo.funding = false;
+    renderDemoBanner();
+    refreshLive();
+  }
+}
+
+// A rule from the vault's own profiles: watch the demo account, buy ETH with the smallest move and longest window the
+// vault allows (the best chance of a buy while you watch), and sell at +8%, at -5% or after 10 quiet minutes
+function demoRule() {
+  const a = "ETH", p = prof(a);
+  return {
+    assets: [a], accounts: ["EuphratY"],
+    perAsset: { [a]: { trend: p.trend, spike: p.spike, minWait: p.minWait, maxWindow: p.maxWindow, takeProfit: 8,
+                       stopLoss: Math.min(5, p.stopLoss), stagnationHours: 10 / 60, stagnationBand: 1, share: 100 } },
+    topics: { [a]: TOPICS[a] },
+    limits: { buyAmount: 50, maxPerTrade: 50, dailyLimit: 200, cooldownHours: 1 / 60 },
+  };
+}
+$("demoSetupBtn").onclick = async () => {
+  demo.settingUp = true;
+  renderDemoBanner();
+  try {
+    const s = live.state ?? await Chain.readState(Chain.account);
+    const deposit = Units.usdcToUnits(Math.min(1000, s.walletUsdc));
+    if (deposit <= 0n) throw new Error("the account has no test mUSDC yet; wait for the faucet, or use \"Get 10,000 test mUSDC\" in Money");
+    demoNote("Step 1 of 3: allowing the vault to take the test mUSDC…");
+    if (s.allowance < deposit) await Chain.send("Approve mUSDC", "usdc", "approve", [Chain.deployment.vault, deposit]);
+    demoNote("Step 2 of 3: depositing it into the vault…");
+    await Chain.send("Deposit", "vault", "deposit", [deposit]);
+    demoNote("Step 3 of 3: saving the demo rule…");
+    const rule = demoRule(), ctx = ruleCtx();
+    const errors = Units.validateRule(rule, ctx);
+    if (errors.length) throw new Error(errors.join("; "));
+    await Chain.send("Save rule", "vault", "setRule", Units.ruleToContract(rule, ctx));
+    live.loadedRuleFor = null; // load the saved rule into the editor
+    await refreshLive();
+    demoNote(`Ready. The vault now waits for a post from @EuphratY about Ether. A buy needs Pyth's ETH price to rise at least ${prof("ETH").trend}% within ${fmtMin(prof("ETH").maxWindow)} after the post: follow it in Activity. Anything it buys, you can sell by hand in History.`);
+    showTab("activity");
+  } catch (err) {
+    demoNote(`Setup stopped: ${failText(err)}`);
+  } finally {
+    demo.settingUp = false;
+    renderDemoBanner();
+  }
+};
+
+$("demoResetBtn").onclick = () => {
+  if (!confirm("Delete this demo account? Its key is removed from this browser, and the test money on it can't be reached again.")) return;
+  try { localStorage.removeItem(DEMO_KEY); } catch {}
+  location.reload();
+};
 
 // Both login buttons: wait for the vault, then let Chain.connect ask the wallet that `pick` returns
 async function login(kind, pick) {
@@ -1503,7 +1620,7 @@ function renderWalletCard() {
   $("walletCard").classList.toggle("hidden", !isLive || !Chain.account);
   if (!isLive || !Chain.account) return;
   const network = NETWORKS[Chain.chainId], s = live.state;
-  $("walletKind").textContent = Chain.walletKind === "passkey" ? "Passkey · Coinbase Smart Wallet" : "Browser wallet";
+  $("walletKind").textContent = { passkey: "Passkey · Coinbase Smart Wallet", demo: "Demo key · this browser only" }[Chain.walletKind] || "Browser wallet";
   $("walletAddress").textContent = Chain.account;
   const explorer = $("walletExplorer");
   explorer.classList.toggle("hidden", !network?.explorer);
@@ -1654,6 +1771,7 @@ async function refreshLive() {
   renderStats();
   validateRule();
   renderLiveFeeds();
+  renderDemoBanner();
   if (!$("tab-profile").classList.contains("hidden")) renderWalletCard();
 }
 

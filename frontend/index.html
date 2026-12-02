@@ -26,6 +26,15 @@
 
   <!-- ===== Live mode: load and wallet problems ===== -->
   <div class="banner hidden" id="liveBanner" role="alert"></div>
+  <!-- ===== Live demo: a throwaway key in this browser ===== -->
+  <div class="demo-banner hidden" id="demoBanner" role="status">
+    <div><b>Live demo account</b> · test money on the test network, worth nothing. Its key lives only in this browser: clearing site data or "Reset demo" deletes it.
+      <div class="small" id="demoStatus"></div></div>
+    <div class="buttons">
+      <button class="btn small primary hidden" id="demoSetupBtn">Set up the demo for me</button>
+      <button class="btn small danger" id="demoResetBtn">Reset demo</button>
+    </div>
+  </div>
 
   <!-- ===== Hero ===== -->
   <section class="hero">
@@ -358,6 +367,11 @@
         <p class="muted small">Face ID, fingerprint or your device's PIN, through Coinbase Smart Wallet. Nothing to install and no seed phrase.</p>
       </div>
       <button class="btn primary" id="connectBtn" type="button" style="width:100%">Connect wallet</button>
+      <div id="demoLogin" class="hidden" style="margin-top:16px">
+        <button class="btn" id="demoBtn" type="button" style="width:100%">Try the live demo: no wallet needed</button>
+        <p class="muted small">Makes a test account in this browser and funds it with free test money, then you use the real vault on the test network. The key stays in this browser only.</p>
+      </div>
+      <div class="muted small" id="connectStatus" role="status"></div>
       <div class="error" id="connectError"></div>
       <p class="muted small" style="margin-bottom:0"><button class="link small" data-goto="tamper" type="button">For judges: test the vault without a wallet →</button></p>
     </div>
